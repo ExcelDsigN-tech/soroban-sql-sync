@@ -1,11 +1,22 @@
 use anyhow::{bail, Result};
-use std::env;
+use std::{env, fmt};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub database_url: String,
     pub soroban_rpc_url: String,
     pub contract_ids: Vec<String>,
+}
+
+// Hand-written so `{:?}` never prints the database URL (it holds the password).
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &"<redacted>")
+            .field("soroban_rpc_url", &self.soroban_rpc_url)
+            .field("contract_ids", &self.contract_ids)
+            .finish()
+    }
 }
 
 impl Config {
@@ -52,5 +63,17 @@ mod tests {
 
         let cfg = config.unwrap();
         assert_eq!(cfg.contract_ids.len(), 2);
+    }
+
+    #[test]
+    fn debug_output_redacts_database_url() {
+        let cfg = Config {
+            database_url: "postgres://user:s3cret@localhost/db".to_string(),
+            soroban_rpc_url: "https://example.org".to_string(),
+            contract_ids: vec!["CA123".to_string()],
+        };
+        let out = format!("{cfg:?}");
+        assert!(!out.contains("s3cret"));
+        assert!(out.contains("<redacted>"));
     }
 }
