@@ -1,0 +1,11 @@
+# Changes to these paths auto-request review from the listed owners.
+# Workflows run code with repository permissions; migrations change stored data.
+
+/.github/workflows/         @ExcelDsigN-tech
+/.github/CODEOWNERS         @ExcelDsigN-tech
+/migrations/                @ExcelDsigN-tech
+/scripts/                   @ExcelDsigN-tech
+
+# Dependency manifests and lockfiles: new dependencies need maintainer review.
+Cargo.toml                  @ExcelDsigN-tech
+Cargo.lock                  @ExcelDsigN-tech

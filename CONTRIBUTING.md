@@ -8,6 +8,8 @@ Thank you for your interest in contributing to **Soroban SQL Sync**! This docume
 - Have a GitHub account and [Git](https://git-scm.com/) configured locally
 - Review [ROADMAP.md](./ROADMAP.md) to understand the project phases and priorities
 
+By participating you agree to follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
+
 ## Get assigned first
 
 Comment on the issue you want to work on and **wait until you are assigned before you start coding**. If you found the issue through [Drips Wave](https://www.drips.network/wave), apply there instead; Wave only credits PRs from the assigned contributor.
@@ -76,9 +78,10 @@ git push origin feature/YourFeatureName
 1. Navigate to the original repository on GitHub
 2. Click **New Pull Request**
 3. Select your branch to compare against `main`
-4. Provide a clear title and description of your changes
-5. Link to any related issues using `Closes #N`
-6. Submit the PR for review
+4. Use a [Conventional Commits](https://www.conventionalcommits.org) title, e.g. `fix(ingest): page getEvents with the RPC cursor`
+5. Fill in the PR template, including every item from the issue's Definition of Done
+6. Link the issue with `Closes #N`
+7. Submit the PR for review
 
 ## PR Guidelines
 
@@ -119,9 +122,10 @@ Our maintainers will review your PR:
 ## Code Standards
 
 ### Rust Code
-- Format: `cargo fmt --all`
-- Lint (CI fails on any warning): `cargo clippy --all-targets -- -D warnings`
-- Test: `cargo test --all-targets`
+- Run `./scripts/ci-local.sh all` before pushing; it runs the same checks as CI
+  (`cargo check`, `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`)
+- `./scripts/ci-local.sh fix` applies formatting and clippy fixes
+- Never edit an existing migration; add a new one
 - Write tests for new functionality
 - Add documentation comments for public APIs
 
@@ -134,11 +138,9 @@ Our maintainers will review your PR:
 
 If you find a bug or have a feature request:
 1. Check [existing issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues)
-2. If not found, create a new issue with:
-   - Clear title and description
-   - Steps to reproduce (for bugs)
-   - Expected vs. actual behavior
-   - Environment details (OS, Rust version, PostgreSQL version)
+2. If not found, open a new issue with the **Standard Issue** form. It asks for the component, impact, a suggested fix and a Definition of Done.
+
+Security vulnerabilities must not be reported in public issues. Follow [SECURITY.md](./SECURITY.md) instead.
 
 ## Contribution Areas
 
@@ -157,7 +159,7 @@ See [ROADMAP.md](./ROADMAP.md) and the [open issues](https://github.com/ExcelDsi
 
 - Review existing [GitHub Issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues)
 - Check the [Project README](./README.md)
-- Ask in a new issue with the `question` label
+- Ask in a comment on the related issue
 
 ---
 

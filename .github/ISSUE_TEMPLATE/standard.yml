@@ -1,0 +1,104 @@
+name: Standard Issue
+description: Report a bug, propose a feature, or flag a problem
+title: "[component] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Title format:** `[component] Short description`, e.g. `[ingest] Listener cursor skips events in a full batch`. Use the same component you pick below.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Soroban SQL Sync does this relate to?
+      options:
+        - "[ingest] RPC listener, XDR decoder, ingestion pipeline (src/ingest/)"
+        - "[storage] Database models, queries, migrations (src/storage/, migrations/)"
+        - "[api] REST API routes, errors, middleware (src/api/)"
+        - "[contracts] Sample Soroban contracts and the event schema"
+        - "[ci] CI workflows and repository automation"
+        - "[docs] README, guides, schema and API docs"
+        - "[infra] Configuration, Docker, deployment"
+        - "[tests] Test suites, fixtures, coverage"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What is wrong or missing, and where. Name files and functions. For a bug, include steps to reproduce and what you expected instead.
+      placeholder: |
+        `poll_once` in `src/ingest/listener.rs` sets the cursor to the highest returned ledger + 1...
+    validations:
+      required: true
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: Who or what is affected, and how badly.
+      placeholder: Events after the 100th in a busy ledger are never stored.
+    validations:
+      required: true
+
+  - type: textarea
+    id: suggested_fix
+    attributes:
+      label: Suggested Fix
+      description: A concrete approach. Point at the code to change.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: type
+    attributes:
+      label: Type
+      options:
+        - Bug
+        - Feature
+        - Enhancement
+        - Security
+        - Performance
+        - Tests
+        - Documentation
+        - Refactor
+        - Chore
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: Your best estimate. A maintainer sets the final severity during triage.
+      options:
+        - "Critical: indexed data is lost or corrupted, secrets leak, or the service can be taken over"
+        - "High: ingestion or the API is broken with no workaround, or wrong data is stored"
+        - "Medium: a feature is broken but has a workaround, or returns wrong non-critical data"
+        - "Low: cosmetic, docs, copy, minor developer experience"
+    validations:
+      required: true
+
+  - type: textarea
+    id: definition_of_done
+    attributes:
+      label: Definition of Done
+      description: One checkbox per acceptance criterion. Keep the CI line last.
+      value: |
+        - [ ]
+        - [ ]
+        - [ ]
+        - [ ]
+        - [ ] All required CI checks pass
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+        Before working on this issue, please read the [Contributing Guidelines](https://github.com/ExcelDsigN-tech/soroban-sql-sync/blob/main/CONTRIBUTING.md). Comment on the issue and wait to be assigned before you start.
+        All official decisions, reviews and coordination happen here on GitHub.
