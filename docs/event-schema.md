@@ -149,5 +149,6 @@ Decoder output:
 The sample emitter in `src/contracts/event_emitter.rs` emits each canonical
 event family with the topic and payload layout above. Fixture metadata lives in
 `fixtures/event-schema/sample-events.json` and points to Soroban test snapshots
-under `test_snapshots/contracts/event_emitter/tests/`. The decoder tests read
-the fixture metadata so schema changes are visible to the indexing layer.
+under `test_snapshots/contracts/event_emitter/tests/`. Decoder tests against
+base64 XDR payloads of these events are planned, so schema changes break a test
+in the indexing layer.
