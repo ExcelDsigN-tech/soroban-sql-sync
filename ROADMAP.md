@@ -7,7 +7,7 @@ Soroban SQL Sync is built in phases. Each item links to its GitHub issue. Open i
 - [x] Core project architecture and dependency setup ([#6](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/6))
 - [x] PostgreSQL schema and migrations ([#1](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/1))
 - [x] CI: build, format, lint, tests and a migration check against Postgres
-- [ ] Contract event schema and sample emitter contract ([#5](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/5))
+- [x] Contract event schema and sample emitter contract ([#5](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/5))
 
 ## Phase 2: Ingestion (in progress)
 

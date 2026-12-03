@@ -29,6 +29,9 @@ async-trait = "0.1"
 axum = "0.7"
 tower = { version = "0.5", features = ["util"] }
 
+[dev-dependencies]
+soroban-sdk = { version = "22.0.0", features = ["testutils"] }
+
 [profile.release]
 opt-level = "z"
 overflow-checks = true
