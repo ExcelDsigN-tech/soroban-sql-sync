@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Run the ci.yml checks locally, area by area.
+# Usage: ./scripts/ci-local.sh <area...>
+# Areas: check fmt clippy test migrate
+#   all   check fmt clippy test (no external services)
+#   full  all + migrate (needs PostgreSQL and sqlx-cli)
+#   fix   apply the auto-fixers (cargo fmt, clippy --fix)
+# migrate uses $DATABASE_URL, or a local default matching ci.yml.
+# Source of truth is .github/workflows/ci.yml. If this file disagrees with it, ci.yml wins.
+
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+DEFAULT_DB_URL="postgres://postgres:postgres@localhost:5432/soroban_sql_sync_test"
+FAILED=()
+
+step() { printf '\n\033[1;34m==> [%s] %s\033[0m\n' "$1" "$2"; }
+
+area() {
+  local name="$1"; shift
+  # Not `if ( "$@" )`: bash ignores set -e inside an if condition, so a failing
+  # step would be skipped and only the area's last command would count.
+  local rc=0
+  set +e; ( set -e; "$@" ); rc=$?; set -e
+  if [ "$rc" -eq 0 ]; then
+    printf '\033[1;32m[%s] PASS\033[0m\n' "$name"
+  else
+    printf '\033[1;31m[%s] FAIL\033[0m\n' "$name"
+    FAILED+=("$name")
+  fi
+}
+
+run_check()   { cd "$ROOT"; step check "cargo check --all-targets"; cargo check --all-targets; }
+run_fmt()     { cd "$ROOT"; step fmt "cargo fmt --all -- --check"; cargo fmt --all -- --check; }
+run_clippy()  { cd "$ROOT"; step clippy "cargo clippy --all-targets -- -D warnings"; cargo clippy --all-targets -- -D warnings; }
+run_test()    { cd "$ROOT"; step test "cargo test --all-targets"; cargo test --all-targets; }
+
+run_migrate() {
+  cd "$ROOT"
+  command -v sqlx >/dev/null || {
+    echo "sqlx-cli not found. Install: cargo install sqlx-cli --no-default-features --features rustls,postgres"
+    exit 1
+  }
+  export DATABASE_URL="${DATABASE_URL:-$DEFAULT_DB_URL}"
+  step migrate "sqlx database create"; sqlx database create
+  step migrate "sqlx migrate run"; sqlx migrate run
+}
+
+run_fix() {
+  cd "$ROOT"
+  step fix "cargo fmt --all"; cargo fmt --all
+  step fix "cargo clippy --fix"; cargo clippy --all-targets --fix --allow-dirty --allow-staged
+}
+
+[ "$#" -gt 0 ] || { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+for arg in "$@"; do
+  case "$arg" in
+    all)  for a in check fmt clippy test; do area "$a" "run_$a"; done ;;
+    full) for a in check fmt clippy test migrate; do area "$a" "run_$a"; done ;;
+    check|fmt|clippy|test|migrate|fix) area "$arg" "run_$arg" ;;
+    *) echo "Unknown area: $arg"; exit 2 ;;
+  esac
+done
+
+if [ "${#FAILED[@]}" -gt 0 ]; then
+  printf '\n\033[1;31mFailed: %s\033[0m\n' "${FAILED[*]}"
+  exit 1
+fi
+printf '\n\033[1;32mAll requested areas passed.\033[0m\n'

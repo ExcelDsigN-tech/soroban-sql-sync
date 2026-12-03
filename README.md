@@ -5,7 +5,7 @@
 
 A small, self-hosted Soroban event indexer written in Rust. Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
 
-> **Status: early development.** The project structure, configuration, database schema and CI are in place. Live ingestion (RPC listener and XDR decoder) is being built in [#2](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/2) and [#3](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/3), so the binary does not index events yet. The [REST API](#rest-api) already serves whatever is in the database. See [ROADMAP.md](./ROADMAP.md).
+> **Status: early development.** The schema, REST API, RPC listener and XDR decoder are merged. Connecting them into a running pipeline is open work: writing decoded events to the database ([#18](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/18)), fixing the listener cursor ([#20](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/20)) and starting the listener from the binary ([#22](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/22)). Until then the binary serves the [REST API](#rest-api) but does not index events. See [ROADMAP.md](./ROADMAP.md).
 
 ## Why
 
@@ -66,12 +66,12 @@ The schema is documented in [migrations/README.md](./migrations/README.md).
 
 ### Checks
 
-These are the same checks CI runs:
+Run the same checks CI runs:
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+./scripts/ci-local.sh all    # check, fmt, clippy, test
+./scripts/ci-local.sh full   # all + migrations (needs PostgreSQL and sqlx-cli)
+./scripts/ci-local.sh fix    # apply cargo fmt and clippy fixes
 ```
 
 ## REST API
