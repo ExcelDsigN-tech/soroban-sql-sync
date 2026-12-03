@@ -17,6 +17,7 @@ body:
         - "[ingest] RPC listener, XDR decoder, ingestion pipeline (src/ingest/)"
         - "[storage] Database models, queries, migrations (src/storage/, migrations/)"
         - "[api] REST API routes, errors, middleware (src/api/)"
+        - "[dashboard] Web dashboard (dashboard/)"
         - "[contracts] Sample Soroban contracts and the event schema"
         - "[ci] CI workflows and repository automation"
         - "[docs] README, guides, schema and API docs"
