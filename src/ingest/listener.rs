@@ -224,6 +224,7 @@ mod tests {
             database_url: "postgres://localhost/soroban_sql_sync_test".to_string(),
             soroban_rpc_url: "https://soroban-testnet.stellar.org:443".to_string(),
             contract_ids: vec!["CCONTRACT1".to_string(), "CCONTRACT2".to_string()],
+            api_addr: "127.0.0.1:3000".parse().unwrap(),
         }
     }
 

@@ -21,7 +21,7 @@ Goal: index live events from a Soroban RPC endpoint into PostgreSQL.
 
 Goal: make indexed data easy to read.
 
-- [ ] REST API: `GET /health` and `GET /events/:contract_id` with pagination and filters ([#4](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/4))
+- [x] REST API: `GET /health` and `GET /events/:contract_id` with pagination and filters ([#4](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/4))
 - [ ] Web dashboard showing sync status and recent events
 
 ## Phase 4: Production readiness (planned)

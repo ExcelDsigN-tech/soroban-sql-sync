@@ -1,4 +1,5 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use std::net::SocketAddr;
 use std::{env, fmt};
 
 #[derive(Clone)]
@@ -6,6 +7,7 @@ pub struct Config {
     pub database_url: String,
     pub soroban_rpc_url: String,
     pub contract_ids: Vec<String>,
+    pub api_addr: SocketAddr,
 }
 
 // Hand-written so `{:?}` never prints the database URL (it holds the password).
@@ -15,6 +17,7 @@ impl fmt::Debug for Config {
             .field("database_url", &"<redacted>")
             .field("soroban_rpc_url", &self.soroban_rpc_url)
             .field("contract_ids", &self.contract_ids)
+            .field("api_addr", &self.api_addr)
             .finish()
     }
 }
@@ -40,10 +43,16 @@ impl Config {
             bail!("CONTRACT_IDS must contain at least one contract ID");
         }
 
+        let api_addr = env::var("API_ADDR")
+            .unwrap_or_else(|_| "127.0.0.1:3000".to_string())
+            .parse()
+            .context("API_ADDR must be a valid socket address, e.g. 127.0.0.1:3000")?;
+
         Ok(Config {
             database_url,
             soroban_rpc_url,
             contract_ids,
+            api_addr,
         })
     }
 }
@@ -54,6 +63,7 @@ mod tests {
 
     #[test]
     fn test_config_from_env() {
+        env::remove_var("API_ADDR");
         env::set_var("DATABASE_URL", "postgres://localhost/test");
         env::set_var("SOROBAN_RPC_URL", "https://soroban-rpc.stellar.org");
         env::set_var("CONTRACT_IDS", "CA123,CA456");
@@ -63,6 +73,7 @@ mod tests {
 
         let cfg = config.unwrap();
         assert_eq!(cfg.contract_ids.len(), 2);
+        assert_eq!(cfg.api_addr.to_string(), "127.0.0.1:3000");
     }
 
     #[test]
@@ -71,6 +82,7 @@ mod tests {
             database_url: "postgres://user:s3cret@localhost/db".to_string(),
             soroban_rpc_url: "https://example.org".to_string(),
             contract_ids: vec!["CA123".to_string()],
+            api_addr: "127.0.0.1:3000".parse().unwrap(),
         };
         let out = format!("{cfg:?}");
         assert!(!out.contains("s3cret"));
