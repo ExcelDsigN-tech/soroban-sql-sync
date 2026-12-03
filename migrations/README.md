@@ -18,44 +18,54 @@ createdb soroban_sql_sync
 sqlx migrate run
 ```
 
-## Schema (Phase 1)
+## Schema
+
+Defined in `20260417000000_init_schema.sql`.
 
 ### `ledgers`
-Tracks each finalized Stellar ledger header.
+One row per synced Stellar ledger.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `sequence` | `BIGINT` | Primary key |
-| `hash` | `TEXT` | Ledger hash (unique) |
-| `close_time` | `TIMESTAMPTZ` | When the ledger closed |
+| `id` | `BIGSERIAL` | Primary key |
+| `sequence` | `BIGINT` | Ledger sequence (unique) |
+| `hash` | `VARCHAR(255)` | Ledger hash (unique) |
+| `timestamp` | `TIMESTAMPTZ` | Ledger close time |
+| `tx_count` | `INT` | Defaults to 0 |
 | `created_at` | `TIMESTAMPTZ` | Row insert time |
+
+Indexes: `sequence`, `timestamp`
 
 ### `contract_events`
-One row per decoded Soroban contract event.
+One row per Soroban contract event.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `id` | `UUID` | Primary key |
-| `ledger_sequence` | `BIGINT` | FK → `ledgers.sequence` |
-| `contract_id` | `TEXT` | Soroban contract address |
-| `topic` | `TEXT` | Event topic (XDR decoded) |
-| `data` | `JSONB` | Full event payload |
-| `transaction_hash` | `TEXT` | Parent transaction |
+| `id` | `BIGSERIAL` | Primary key |
+| `ledger_seq` | `BIGINT` | FK to `ledgers.sequence`, cascades on delete |
+| `tx_hash` | `VARCHAR(255)` | Parent transaction |
+| `contract_id` | `VARCHAR(255)` | Soroban contract address |
+| `event_type` | `VARCHAR(255)` | Nullable |
+| `topics` | `TEXT` | Nullable |
+| `data` | `JSONB` | Decoded event payload, nullable |
 | `created_at` | `TIMESTAMPTZ` | Row insert time |
 
-Indexes: `contract_id`, `ledger_sequence`
+Indexes: `contract_id`, `ledger_seq`, `created_at`, `event_type`
 
 ### `transaction_meta`
-Metadata for transactions containing contract events.
+Metadata for transactions that contain contract events.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `id` | `UUID` | Primary key |
-| `transaction_hash` | `TEXT` | Unique |
-| `ledger_sequence` | `BIGINT` | FK → `ledgers.sequence` |
-| `status` | `TEXT` | `success` / `failed` |
-| `fee_charged` | `BIGINT` | Stroops |
+| `id` | `BIGSERIAL` | Primary key |
+| `tx_hash` | `VARCHAR(255)` | Unique |
+| `ledger_seq` | `BIGINT` | FK to `ledgers.sequence`, cascades on delete |
+| `fee` | `BIGINT` | Stroops, nullable |
+| `status` | `VARCHAR(50)` | Nullable |
+| `raw_meta` | `TEXT` | Nullable |
 | `created_at` | `TIMESTAMPTZ` | Row insert time |
+
+Indexes: `tx_hash`, `ledger_seq`, `status`
 
 ## Adding a New Migration
 
