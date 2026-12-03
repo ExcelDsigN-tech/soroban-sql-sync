@@ -328,9 +328,10 @@ mod tests {
                         .is_none_or(|to_ledger| event.ledger_seq <= to_ledger)
                 })
                 .filter(|event| {
-                    filters.event_type.as_ref().is_none_or(|event_type| {
-                        event.event_type.as_ref() == Some(event_type)
-                    })
+                    filters
+                        .event_type
+                        .as_ref()
+                        .is_none_or(|event_type| event.event_type.as_ref() == Some(event_type))
                 })
                 .cloned()
                 .collect::<Vec<_>>();

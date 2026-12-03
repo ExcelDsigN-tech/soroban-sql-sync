@@ -39,6 +39,13 @@ impl IntoResponse for ApiError {
             }
         };
 
-        (status, Json(ErrorResponse { error: message, code })).into_response()
+        (
+            status,
+            Json(ErrorResponse {
+                error: message,
+                code,
+            }),
+        )
+            .into_response()
     }
 }

@@ -88,7 +88,7 @@ impl EventRepository {
     }
 }
 
-fn push_event_filters(query: &mut QueryBuilder<Postgres>, filters: &EventFilters) {
+fn push_event_filters<'a>(query: &mut QueryBuilder<'a, Postgres>, filters: &'a EventFilters) {
     if let Some(from_ledger) = filters.from_ledger {
         query.push(" AND ledger_seq >= ").push_bind(from_ledger);
     }

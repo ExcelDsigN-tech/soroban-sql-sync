@@ -1,81 +1,35 @@
-# Stellar Wave — Roadmap
+# Roadmap
 
-A high-performance Soroban event indexer bridging Stellar to PostgreSQL.
+Soroban SQL Sync is built in phases. Each item links to its GitHub issue. Open issues are available to contributors; ask to be assigned before starting.
 
-## Current Status: 🚀 In Active Development
+## Phase 1: Foundation (done)
 
-| Phase | Status | Issues | Target |
-|-------|--------|--------|--------|
-| **Phase 1: Foundation** | In Progress | [#1–#7](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues) | Proof of technical readiness |
-| **Phase 2: Ingestion** | Planned | — | Live blockchain event ingestion |
-| **Phase 3: Visibility** | Planned | — | REST API + React dashboard |
+- [x] Core project architecture and dependency setup ([#6](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/6))
+- [x] PostgreSQL schema and migrations ([#1](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/1))
+- [x] CI: build, format, lint, tests and a migration check against Postgres
+- [ ] Contract event schema and sample emitter contract ([#5](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/5))
 
----
+## Phase 2: Ingestion (in progress)
 
-## Phase 1: Foundation (Current)
+Goal: index live events from a Soroban RPC endpoint into PostgreSQL.
 
-### Goal
-Prove the project is technically ready to ingest and persist Soroban events.
+- [ ] Soroban RPC event listener with checkpointing and retry ([#2](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/2))
+- [ ] XDR decoding into JSON-friendly structures ([#3](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/3))
+- [ ] Write decoded events to the database idempotently, so restarts do not create duplicates
 
-### Deliverables
-1. **[#6] Core Project Architecture & Dependency Setup**
-   - Rust module scaffold (`ingest`, `storage`, `api`, `types`, `config`)
-   - Dependencies: tokio, sqlx, soroban-sdk, stellar-rpc-client, serde, tracing
-   - `cargo check` passing
+## Phase 3: Access (planned)
 
-2. **[#1] PostgreSQL Schema Design & Migrations**
-   - Tables: `ledgers`, `contract_events`, `transaction_meta`
-   - Indexes for query performance
-   - Up/down migrations working
+Goal: make indexed data easy to read.
 
-3. **[#5] Contract Event Schema & Emission Spec** (optional, parallel)
-   - Define canonical event schema for contracts
-   - Sample Soroban contract with event emissions
+- [x] REST API: `GET /health` and `GET /events/:contract_id` with pagination and filters ([#4](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/4))
+- [ ] Web dashboard showing sync status and recent events
 
----
+## Phase 4: Production readiness (planned)
 
-## Phase 2: Ingestion (Planned)
+- [ ] Ledger rollback handling
+- [ ] Backfill of history older than the RPC retention window
+- [ ] Metrics and health monitoring
+- [ ] Docker Compose setup for local development
+- [ ] Load testing with many contracts
 
-### Goal
-Demonstrate live connectivity to Stellar RPC and event processing pipeline.
-
-### Deliverables
-- **[#2] Soroban RPC Event Listener** — async worker polling for events
-- **[#3] XDR Decoding Layer** — transform raw XDR into normalized structs
-- Events persisted to PostgreSQL
-
----
-
-## Phase 3: Visibility (Planned)
-
-### Goal
-Make indexed data accessible and visible to reviewers and users.
-
-### Deliverables
-- **[#7] REST API** — `/health`, `/events/:contract_id` endpoints
-- **[#4] React Dashboard** — live sync status, events table, Tailwind UI
-
----
-
-## Development Instructions
-
-### Local Setup
-```bash
-# Clone and install dependencies
-cargo build
-
-# Run migrations
-sqlx migrate run
-
-# Start local development
-cargo run
-```
-
-### Contribution Guidelines
-- Link PRs to issues: `Closes #N`
-- Include proof screenshots (compile output, test results, migrations)
-- All acceptance criteria must be met before closing an issue
-
-### See Also
-- [GitHub Issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues)
-- [GitHub Projects](https://github.com/ExcelDsigN-tech/soroban-sql-sync/projects)
+Items without an issue link do not have an issue yet. They will be opened as the earlier phases land.

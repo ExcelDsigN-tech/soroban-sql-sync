@@ -12,10 +12,13 @@ use tracing::{error, info};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Load .env if present; real environment variables take precedence.
+    dotenvy::dotenv().ok();
+
     // Initialize tracing
     tracing_subscriber::fmt::init();
 
-    info!("Stellar Wave — Soroban SQL Sync initializing...");
+    info!("Soroban SQL Sync starting");
 
     // Load configuration from environment
     let config = config::Config::from_env()?;

@@ -1,84 +1,84 @@
-# 🌉 Soroban-SQL-Sync: A High-Performance Bridge Between Stellar/Soroban and Relational Databases
+# Soroban SQL Sync
 
-![STELLAR](https://img.shields.io/badge/STELLAR-1f4788?style=flat-square&logo=stellar) ![SOROBAN](https://img.shields.io/badge/SOROBAN%20(RUST)-FF6B35?style=flat-square) ![POSTGRESQL](https://img.shields.io/badge/POSTGRESQL-336791?style=flat-square&logo=postgresql) ![LICENSE](https://img.shields.io/badge/LICENSE-MIT-90EE90?style=flat-square)
+[![CI](https://github.com/ExcelDsigN-tech/soroban-sql-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/ExcelDsigN-tech/soroban-sql-sync/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
-**Soroban-SQL-Sync** is a modular, performance-first infrastructure tool designed to solve the data availability gap in the Stellar ecosystem. By indexing smart contract events and storing them in a relational database, developers get instant access to historical data, complex queries, and real-time analytics—without hitting RPC rate limits or waiting for slow sequential calls.
+A small, self-hosted Soroban event indexer written in Rust. Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
 
-## 🛠️ Why Soroban-SQL-Sync?
+> **Status: early development.** The project structure, configuration, database schema and CI are in place. Live ingestion (RPC listener and XDR decoder) is being built in [#2](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/2) and [#3](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/3), so the binary does not index events yet. The [REST API](#rest-api) already serves whatever is in the database. See [ROADMAP.md](./ROADMAP.md).
 
-While smart contracts excel at execution, querying historical event data directly from an RPC node is inefficient for production-grade dApps. This project provides a robust solution for developers who need a structured, SQL-ready mirror of their smart contract's state and history, enabling:
+## Why
 
-- **Complex Queries & Aggregations** – Full SQL power for analytics and reporting
-- **Real-Time Data Visualization** – Dashboards and monitoring without RPC delays
-- **Production-Grade Data Availability** – Type-safe, consistent data with reorg resilience
+Soroban RPC only keeps recent history. The public testnet RPC, for example, retains 120,960 ledgers (about 7 days), and `getEvents` cannot return anything older. A dApp that needs event history, analytics or a dashboard has to store events itself as they happen.
 
-## 🏗️ Technical Architecture
+Soroban SQL Sync aims to do that one job with as little setup as possible:
 
-Built with a senior-level backend stack optimized for high-throughput and data integrity:
+- **Self-hosted.** Runs next to your own Postgres. No hosted service, no API keys beyond your RPC provider.
+- **Plain SQL.** Events land in ordinary tables (`ledgers`, `contract_events`, `transaction_meta`), so any SQL client, BI tool or backend can read them.
+- **Configured by environment.** A database URL, an RPC URL and a list of contract IDs.
 
-- **Language:** Rust 🦀
-- **Concurrency:** **Tokio async runtime** for non-blocking, high-performance I/O
-- **Persistence:** **sqlx** for type-safe, compile-time checked PostgreSQL interactions
-- **Protocol:** Direct integration with Stellar Horizon and Soroban RPC nodes
+### When to use something else
 
-## ✨ Core Features
+| You want | Consider |
+|----------|----------|
+| A managed, hosted indexer | [Mercury](https://mercurydata.app), [SubQuery](https://subquery.network) |
+| Full network history for analytics | SDF's [Hubble](https://developers.stellar.org/docs/data/analytics/hubble) dataset |
+| Custom pipelines over full ledger history | SDF's [Composable Data Platform](https://developers.stellar.org/docs/data/indexers/build-your-own/ingest-sdk) |
+| Your own contracts' events in your own Postgres, starting now | This project |
 
-- **Live Event Indexing** – Catch and decode custom contract events in real-time
-- **Relational Storage** – Map raw XDR data into clean, queryable PostgreSQL tables
-- **Reorg Resilience** – Gracefully handle ledger rollbacks and maintain data consistency
-- **Developer CLI** – Manage sync offsets, run migrations, and monitor health
-- **Type-Safe** – Compile-time checked database queries prevent runtime errors
+Soroban SQL Sync indexes from the moment it starts. Backfilling events older than the RPC retention window is not supported yet.
 
-## 📦 Getting Started
+## Stack
+
+- Rust with the [Tokio](https://tokio.rs) async runtime
+- [sqlx](https://github.com/transact-rs/sqlx) for PostgreSQL access and migrations
+- [axum](https://github.com/tokio-rs/axum) for the REST API
+
+## Getting started
 
 ### Prerequisites
 
-  - Rust (latest stable)
-  - PostgreSQL 14+
-  - A Stellar/Soroban RPC endpoint
+- Rust (latest stable)
+- PostgreSQL 14+
+- A Soroban RPC endpoint. `.env.example` uses SDF's public testnet RPC. For mainnet, pick a [provider](https://developers.stellar.org/docs/data/apis/rpc/providers).
 
-### Installation & Local Setup
+### Setup
 
-1.  **Clone the repository:**
-    ```bash
-    git clone https://github.com/ExcelDsigN-tech/soroban-sql-sync.git
-    cd soroban-sql-sync
-    ```
+```bash
+git clone https://github.com/ExcelDsigN-tech/soroban-sql-sync.git
+cd soroban-sql-sync
 
-2.  **Configure Environment:**
-    ```bash
-    cp .env.example .env
-    # Edit .env with your PostgreSQL and Stellar RPC credentials
-    ```
+cp .env.example .env
+# Edit .env: DATABASE_URL, SOROBAN_RPC_URL, CONTRACT_IDS
 
-3.  **Install Dependencies:**
-    ```bash
-    cargo check
-    ```
+createdb soroban_sql_sync
+cargo run
+```
 
-4.  **Set Up Database:**
-    ```bash
-    # Install sqlx-cli if needed
-    cargo install sqlx-cli --no-default-features --features postgres
-    
-    # Create database
-    createdb soroban_sql_sync
-    
-    # Run migrations
-    sqlx migrate run
-    ```
+`cargo run` connects to the database and applies the migrations in [`migrations/`](./migrations) automatically. To manage migrations by hand, install `sqlx-cli`:
 
-5.  **Build and Run:**
-    ```bash
-    cargo build --release
-    cargo run
-    ```
+```bash
+cargo install sqlx-cli --no-default-features --features rustls,postgres
+sqlx migrate run
+```
 
-### REST API
+The schema is documented in [migrations/README.md](./migrations/README.md).
+
+### Checks
+
+These are the same checks CI runs:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+## REST API
 
 The service starts an Axum API server on `API_ADDR` (`127.0.0.1:3000` by default).
 
-#### `GET /health`
+### `GET /health`
 
 Returns API, database, ingestion, and latest synced ledger status.
 
@@ -92,7 +92,7 @@ Example response:
 }
 ```
 
-#### `GET /events/:contract_id`
+### `GET /events/:contract_id`
 
 Returns indexed contract events from PostgreSQL.
 
@@ -130,6 +130,8 @@ Example response:
 }
 ```
 
+### Errors
+
 Error responses use a consistent JSON shape:
 ```json
 {
@@ -138,52 +140,29 @@ Error responses use a consistent JSON shape:
 }
 ```
 
-## 📋 Project Roadmap
+Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs.
 
+## Project layout
 
+```
+src/
+  main.rs        startup: config, database pool, migrations
+  config.rs      environment configuration
+  types.rs       shared event and API types
+  ingest/        RPC listener and XDR decoder (in progress)
+  storage/       database models and queries
+  api/           REST API
+migrations/      SQL migrations
+```
 
-### Phase 1: Foundation (MVP)
-- ☐ Core project architecture and dependency setup
-- ☐ PostgreSQL schema design and migrations
-- ☐ Smart contract event schema specification
-- ☐ Basic event indexing pipeline
+## Contributing
 
-### Phase 2: Live Indexing
-- ☐ Real-time contract event listener
-- ☐ XDR decoder for custom event types
-- ☐ Database write optimization
+Contributions are welcome.
 
-### Phase 3: Analytics & Queries
-- ☐ SQL query interface for historical data
-- ☐ Reorg resilience and ledger rollback handling
-- ☐ Performance monitoring and health checks
+1. Pick an open [issue](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues) and ask to be assigned before you start. If you found the issue through [Drips Wave](https://www.drips.network/wave), apply there and wait for assignment.
+2. Read [CONTRIBUTING.md](./CONTRIBUTING.md) for the branch, commit and PR conventions.
+3. Open a PR that references the issue with `Closes #N` and make sure CI passes.
 
-### Phase 4: Production Scale
-- ☐ Mainnet deployment framework
-- ☐ High-throughput stress testing
-- ☐ Multi-contract event aggregation
+## License
 
-## ⚖️ License
-
-This project is licensed under the **MIT License** - see the [LICENSE](./LICENSE) file for details.
-
-## 🤝 Contribution & Stellar Wave
-
-This project is part of **Stellar Wave** initiative. We welcome contributions from the community.
-
-**How to Contribute:**
-1. **Fork the Project** – Create your own copy of the repository
-2. **Create your Feature Branch** – Use `git checkout -b feature/YourFeatureName` to work on a new feature
-3. **Commit your Changes** – Use `git commit -m "Add YourFeature"`
-4. **Push to the Branch** – Use `git push origin feature/YourFeatureName`
-5. **Open a Pull Request** – Submit your PR with a clear description
-
-For detailed contribution guidelines, see [CONTRIBUTING.md](./CONTRIBUTING.md).
-
-**Additional Guidelines:**
-- Check [GitHub Issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues) for current milestones
-- Link PRs to issues with "Closes #N" in commit messages
-- Include proof screenshots (build output, test results, migrations)
-- Follow Phase 1 → 2 → 3 progression for maximum impact
-
------
+[MIT](./LICENSE)
