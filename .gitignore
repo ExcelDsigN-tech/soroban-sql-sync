@@ -21,11 +21,10 @@ target
 #.idea/
 
 # --- Security & Database ---
-.env
-.env.local
 *.db
 *.db-journal
 
 # --- IDEs ---
-.vscode/
 .DS_Store
+config.bat
+node_modules

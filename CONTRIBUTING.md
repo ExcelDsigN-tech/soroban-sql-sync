@@ -1,14 +1,18 @@
-# 🤝 Contributing to Soroban-SQL-Sync
+# Contributing to Soroban SQL Sync
 
-Thank you for your interest in contributing to **Soroban-SQL-Sync**! This document outlines the process for contributing to our project.
+Thank you for your interest in contributing to **Soroban SQL Sync**! This document outlines the process for contributing to our project.
 
-## 📋 Before You Start
+## Before You Start
 
 - Ensure you have [Rust](https://www.rust-lang.org/) and [PostgreSQL](https://www.postgresql.org/) installed
 - Have a GitHub account and [Git](https://git-scm.com/) configured locally
 - Review [ROADMAP.md](./ROADMAP.md) to understand the project phases and priorities
 
-## 🚀 Contribution Workflow
+## Get assigned first
+
+Comment on the issue you want to work on and **wait until you are assigned before you start coding**. If you found the issue through [Drips Wave](https://www.drips.network/wave), apply there instead; Wave only credits PRs from the assigned contributor.
+
+## Contribution Workflow
 
 ### Step 1: Fork the Project
 
@@ -76,7 +80,7 @@ git push origin feature/YourFeatureName
 5. Link to any related issues using `Closes #N`
 6. Submit the PR for review
 
-## ✅ PR Guidelines
+## PR Guidelines
 
 When submitting a pull request:
 
@@ -87,7 +91,8 @@ When submitting a pull request:
 - **Test locally** – Ensure the code builds and tests pass before pushing
 
 Example PR description:
-```
+
+~~~markdown
 ## Description
 Implements XDR event decoding for custom contract events.
 
@@ -100,12 +105,10 @@ Closes #42
 - Added unit tests for decoder functions
 
 ## Testing
-```
-[Screenshot of passing tests]
-```
-```
+Output of `cargo test` (or a screenshot)
+~~~
 
-## 🔄 Code Review Process
+## Code Review Process
 
 Our maintainers will review your PR:
 - We may request changes or ask clarifying questions
@@ -113,11 +116,12 @@ Our maintainers will review your PR:
 - Approval requires at least one maintainer sign-off
 - After approval, we'll merge your PR and credit your contribution
 
-## 📝 Code Standards
+## Code Standards
 
 ### Rust Code
-- Use `cargo fmt` for formatting: `cargo fmt`
-- Run `cargo clippy` for linting: `cargo clippy`
+- Format: `cargo fmt --all`
+- Lint (CI fails on any warning): `cargo clippy --all-targets -- -D warnings`
+- Test: `cargo test --all-targets`
 - Write tests for new functionality
 - Add documentation comments for public APIs
 
@@ -126,7 +130,7 @@ Our maintainers will review your PR:
 - Rebase and squash commits if needed before merging
 - Use meaningful commit messages
 
-## 🐛 Reporting Issues
+## Reporting Issues
 
 If you find a bug or have a feature request:
 1. Check [existing issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues)
@@ -136,7 +140,7 @@ If you find a bug or have a feature request:
    - Expected vs. actual behavior
    - Environment details (OS, Rust version, PostgreSQL version)
 
-## 📊 Contribution Areas
+## Contribution Areas
 
 We welcome contributions in these areas:
 
@@ -147,9 +151,9 @@ We welcome contributions in these areas:
 - **Testing** – Unit tests, integration tests, test coverage
 - **DevEx** – Build scripts, CLI tooling, developer experience
 
-See [PHASE_1_LAUNCH.md](./PHASE_1_LAUNCH.md) and [ROADMAP.md](./ROADMAP.md) for current focus areas.
+See [ROADMAP.md](./ROADMAP.md) and the [open issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues) for current focus areas.
 
-## ❓ Questions?
+## Questions?
 
 - Review existing [GitHub Issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues)
 - Check the [Project README](./README.md)
@@ -157,4 +161,4 @@ See [PHASE_1_LAUNCH.md](./PHASE_1_LAUNCH.md) and [ROADMAP.md](./ROADMAP.md) for 
 
 ---
 
-**Thank you for contributing to Soroban-SQL-Sync! 🚀**
+**Thank you for contributing to Soroban SQL Sync!**
