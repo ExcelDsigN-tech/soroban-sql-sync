@@ -206,9 +206,7 @@ impl Default for XdrDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::xdr::{
-        ContractId, Hash, ScAddress, ScBytes, ScSymbol, VecM, WriteXdr,
-    };
+    use soroban_sdk::xdr::{Hash, ScAddress, ScBytes, ScSymbol, ScVec, VecM, WriteXdr};
 
     #[test]
     fn test_decode_symbol_address_integers_bytes_and_vec() {
@@ -217,7 +215,7 @@ mod tests {
         let topic_sym = ScVal::Symbol(ScSymbol::try_from("transfer").unwrap())
             .to_xdr_base64(Limits::none())
             .unwrap();
-        let addr_val = ScVal::Address(ScAddress::Contract(ContractId(Hash([7_u8; 32]))))
+        let addr_val = ScVal::Address(ScAddress::Contract(Hash([7_u8; 32])))
             .to_xdr_base64(Limits::none())
             .unwrap();
 
@@ -228,7 +226,7 @@ mod tests {
         ]
         .try_into()
         .unwrap();
-        let value_xdr = ScVal::Vec(Some(vec_items))
+        let value_xdr = ScVal::Vec(Some(ScVec(vec_items)))
             .to_xdr_base64(Limits::none())
             .unwrap();
 
@@ -243,7 +241,9 @@ mod tests {
             .to_string(),
         };
 
-        let decoded = decoder.decode(&raw).expect("valid XDR envelope should decode");
+        let decoded = decoder
+            .decode(&raw)
+            .expect("valid XDR envelope should decode");
         assert_eq!(decoded.event_type, "transfer");
         assert_eq!(decoded.ledger_seq, 42);
         assert_eq!(decoded.data["value"][0], json!("500000"));
