@@ -84,8 +84,13 @@ src/
   ingest/        RPC listener and XDR decoder (in progress)
   storage/       database models and queries
   api/           HTTP API (in progress)
+  contracts/     sample Soroban contract that emits the canonical events
 migrations/      SQL migrations
+docs/            event schema spec (event-schema.md)
+fixtures/        sample event fixtures
 ```
+
+Contracts that want their events indexed cleanly should follow the [event schema](./docs/event-schema.md).
 
 ## Contributing
 
