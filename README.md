@@ -3,13 +3,17 @@
 [![CI](https://github.com/ExcelDsigN-tech/soroban-sql-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/ExcelDsigN-tech/soroban-sql-sync/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
-A small, self-hosted Soroban event indexer written in Rust. Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
+A small, self-hosted Soroban event indexer written in Rust.
+Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
 
-> **Status: early development.** The schema, REST API, RPC listener and XDR decoder are merged. Connecting them into a running pipeline is open work: writing decoded events to the database ([#18](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/18)), fixing the listener cursor ([#20](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/20)) and starting the listener from the binary ([#22](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/22)). Until then the binary serves the [REST API](#rest-api) but does not index events. See [ROADMAP.md](./ROADMAP.md).
+> **Status: early development.** The schema, REST API, RPC listener and XDR decoder are merged.
+> Connecting them into a running pipeline is open work: writing decoded events to the database ([#18](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/18)), fixing the listener cursor ([#20](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/20)) and starting the listener from the binary
+> ([#22](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/22)). Until then the binary serves the [REST API](#rest-api) but does not index events. See [ROADMAP.md](./ROADMAP.md).
 
 ## Why
 
-Soroban RPC only keeps recent history. The public testnet RPC, for example, retains 120,960 ledgers (about 7 days), and `getEvents` cannot return anything older. A dApp that needs event history, analytics or a dashboard has to store events itself as they happen.
+Soroban RPC only keeps recent history. The public testnet RPC, for example, retains 120,960 ledgers (about 7 days), and `getEvents` cannot return anything older.
+A dApp that needs event history, analytics or a dashboard has to store events itself as they happen.
 
 Soroban SQL Sync aims to do that one job with as little setup as possible:
 
@@ -40,7 +44,8 @@ Soroban SQL Sync indexes from the moment it starts. Backfilling events older tha
 
 - Rust (latest stable)
 - PostgreSQL 14+
-- A Soroban RPC endpoint. `.env.example` uses SDF's public testnet RPC. For mainnet, pick a [provider](https://developers.stellar.org/docs/data/apis/rpc/providers).
+- A Soroban RPC endpoint. `.env.example` uses SDF's public testnet RPC. For mainnet, pick a
+  [provider](https://developers.stellar.org/docs/data/apis/rpc/providers).
 
 ### Setup
 
@@ -64,6 +69,22 @@ sqlx migrate run
 
 The schema is documented in [migrations/README.md](./migrations/README.md).
 
+### Configuration
+
+Every setting is read from the environment by `src/config.rs`. [`.env.example`](./.env.example) is a ready-to-copy template; the table below says which values are required and what each one has to look like.
+
+| Variable | Required | Default | Format | Example |
+|----------|----------|---------|--------|---------|
+| `DATABASE_URL` | Yes | — | PostgreSQL connection URL | `postgres://postgres:password@localhost:5432/soroban_sql_sync` |
+| `SOROBAN_RPC_URL` | Yes | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
+| `CONTRACT_IDS` | Yes | — | Comma-separated contract IDs; whitespace is trimmed and empty entries are dropped | `CA123456789ABCDEF,CA987654321FEDCBA` |
+| `API_ADDR` | No | `127.0.0.1:3000` | Socket address, `host:port` | `0.0.0.0:3000` |
+| `RUST_LOG` | No | — | `tracing` filter level | `info` |
+
+A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. `API_ADDR` must parse as a socket address, or start-up fails.
+
+`RUST_LOG` is listed for completeness: it is present in `.env.example`, but it has no effect until [#34](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/34) is fixed.
+
 ### Checks
 
 Run the same checks CI runs:
@@ -83,6 +104,7 @@ The service starts an Axum API server on `API_ADDR` (`127.0.0.1:3000` by default
 Returns API, database, ingestion, and latest synced ledger status.
 
 Example response:
+
 ```json
 {
   "status": "ok",
@@ -97,6 +119,7 @@ Example response:
 Returns indexed contract events from PostgreSQL.
 
 Query parameters:
+
 - `page` - 1-based page number, defaults to `1`
 - `page_size` - items per page, defaults to `50`, maximum `500`
 - `from_ledger` - optional lower ledger bound
@@ -104,11 +127,13 @@ Query parameters:
 - `event_type` - optional event type filter, such as `transfer`, `mint`, `swap`, or `approve`
 
 Example request:
+
 ```bash
 curl "http://127.0.0.1:3000/events/CCONTRACT...?from_ledger=100&page=1&page_size=50&event_type=transfer"
 ```
 
 Example response:
+
 ```json
 {
   "contract_id": "CCONTRACT...",
@@ -133,6 +158,7 @@ Example response:
 ### Errors
 
 Error responses use a consistent JSON shape:
+
 ```json
 {
   "error": "page must be greater than or equal to 1",
