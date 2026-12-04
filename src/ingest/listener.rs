@@ -1,5 +1,7 @@
 use crate::config::Config;
-use crate::types::RawEvent;
+use crate::ingest::decoder::XdrDecoder;
+use crate::storage::EventRepository;
+use crate::types::{DecodedEvent, RawEvent};
 use anyhow::Result;
 use sqlx::PgPool;
 use std::future::Future;
@@ -106,7 +108,9 @@ impl EventListener {
             );
 
             matched.push(RawEvent {
+                event_id: ev.id,
                 ledger_seq: u64::from(ev.ledger),
+                ledger_closed_at: ev.ledger_closed_at,
                 tx_hash,
                 contract_id: ev.contract_id,
                 xdr_payload,
@@ -147,6 +151,9 @@ impl EventListener {
             .await?;
 
         let raw_events = self.filter_watched_events(response.events);
+        // Store before checkpointing: if storing fails, the batch is fetched
+        // again on the next poll, and already-stored events are skipped.
+        self.store_events(&raw_events).await?;
         let highest_ledger = raw_events
             .iter()
             .map(|e| u32::try_from(e.ledger_seq).unwrap_or(start_ledger))
@@ -159,6 +166,27 @@ impl EventListener {
         }
 
         Ok(raw_events)
+    }
+
+    /// Decodes a batch and writes it to PostgreSQL. Events that fail to decode
+    /// are stored as `decode_error` rows rather than stopping ingestion.
+    async fn store_events(&self, raw_events: &[RawEvent]) -> Result<()> {
+        let Some(pool) = &self.pool else {
+            return Ok(());
+        };
+        if raw_events.is_empty() {
+            return Ok(());
+        }
+        let decoder = XdrDecoder::new();
+        let batch: Vec<(RawEvent, DecodedEvent)> = raw_events
+            .iter()
+            .map(|raw| (raw.clone(), decoder.decode_non_fatal(raw)))
+            .collect();
+        let stored = EventRepository::new(pool.clone())
+            .store_events(&batch)
+            .await?;
+        info!(received = batch.len(), stored, "Stored contract events");
+        Ok(())
     }
 
     /// Polls until `shutdown` completes. Shutdown also interrupts the wait

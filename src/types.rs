@@ -4,7 +4,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawEvent {
+    /// The RPC's unique event id (`getEvents` `id`), used to store each event once.
+    pub event_id: String,
     pub ledger_seq: u64,
+    /// Ledger close time as returned by the RPC (RFC 3339).
+    pub ledger_closed_at: String,
     pub tx_hash: String,
     pub contract_id: String,
     pub xdr_payload: String,

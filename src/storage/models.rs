@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub struct Ledger {
     pub id: i64,
     pub sequence: i64,
-    pub hash: String,
+    pub hash: Option<String>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
     pub tx_count: i32,
 }
