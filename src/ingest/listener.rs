@@ -51,9 +51,10 @@ impl EventListener {
         let Some(pool) = &self.pool else {
             return Ok(None);
         };
-        let latest: Option<i64> = sqlx::query_scalar("SELECT MAX(sequence) FROM ledgers")
-            .fetch_one(pool)
-            .await?;
+        let latest: Option<i64> =
+            sqlx::query_scalar("SELECT last_ledger FROM sync_state WHERE id = 1")
+                .fetch_optional(pool)
+                .await?;
         Ok(latest.and_then(|seq| u32::try_from(seq).ok()))
     }
 
@@ -61,15 +62,13 @@ impl EventListener {
         let Some(pool) = &self.pool else {
             return Ok(());
         };
-        let seq_i64 = i64::from(ledger_seq);
-        let synthetic_hash = format!("ledger-{ledger_seq}");
         sqlx::query(
-            r#"INSERT INTO ledgers (sequence, hash, timestamp, tx_count)
-               VALUES ($1, $2, NOW(), 0)
-               ON CONFLICT (sequence) DO NOTHING"#,
+            r#"INSERT INTO sync_state (id, last_ledger, updated_at)
+               VALUES (1, $1, NOW())
+               ON CONFLICT (id) DO UPDATE
+               SET last_ledger = EXCLUDED.last_ledger, updated_at = NOW()"#,
         )
-        .bind(seq_i64)
-        .bind(synthetic_hash)
+        .bind(i64::from(ledger_seq))
         .execute(pool)
         .await?;
         Ok(())
@@ -226,6 +225,27 @@ mod tests {
             contract_ids: vec!["CCONTRACT1".to_string(), "CCONTRACT2".to_string()],
             api_addr: "127.0.0.1:3000".parse().unwrap(),
         }
+    }
+
+    // Database tests are ignored by default. CI runs them against PostgreSQL;
+    // locally, set DATABASE_URL and run `cargo test -- --include-ignored`.
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn checkpoint_survives_restart_and_writes_no_ledger_rows(pool: PgPool) {
+        let first = EventListener::new(sample_config()).with_pool(pool.clone());
+        assert_eq!(first.load_checkpoint().await.unwrap(), None);
+        first.save_checkpoint(100).await.unwrap();
+        first.save_checkpoint(250).await.unwrap();
+
+        // A new listener on the same database resumes where the first stopped.
+        let restarted = EventListener::new(sample_config()).with_pool(pool.clone());
+        assert_eq!(restarted.load_checkpoint().await.unwrap(), Some(250));
+
+        let ledger_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledgers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ledger_rows, 0);
     }
 
     #[test]
