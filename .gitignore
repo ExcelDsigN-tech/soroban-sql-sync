@@ -29,3 +29,4 @@ target
 # --- IDEs ---
 .vscode/
 .DS_Store
+.serena/
