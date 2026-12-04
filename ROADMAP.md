@@ -32,6 +32,8 @@ Goal: make indexed data easy to read.
 - [ ] `/health` reports real database and ingestion status ([#23](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/23))
 - [ ] Configurable CORS for browser clients ([#36](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/36))
 - [ ] Web dashboard showing sync status and recent events ([#37](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/37))
+- [ ] OpenAPI spec for the REST API ([#45](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/45))
+- [ ] Route tests for the remaining `/events` validation errors ([#46](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/46))
 
 ## Phase 4: Production readiness (planned)
 
@@ -39,6 +41,8 @@ Goal: make indexed data easy to read.
 - [ ] Prometheus metrics endpoint ([#39](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/39))
 - [ ] Dockerfile and Docker Compose setup for local development ([#38](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/38))
 - [ ] `RUST_LOG` controls log verbosity ([#34](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/34))
+- [ ] Configuration reference table in the README ([#44](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/44))
+- [ ] Tests for the config error paths ([#43](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/43))
 - [ ] Server-appropriate release build profile ([#35](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/35))
 - [ ] Load testing with many contracts
 - [ ] Sample contract in its own crate ([#16](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/16))
