@@ -87,7 +87,7 @@ pub fn create_router(pool: PgPool) -> Router {
 pub fn create_router_with_store(store: Arc<dyn EventStore>) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/events/:contract_id", get(events_by_contract))
+        .route("/events/{contract_id}", get(events_by_contract))
         .layer(middleware::from_fn(correlation_id_middleware))
         .with_state(ApiState::new(store))
 }
