@@ -21,6 +21,8 @@ Goal: index live events from a Soroban RPC endpoint into PostgreSQL.
 - [ ] Start the listener from the binary and handle SIGTERM ([#22](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/22))
 - [ ] Decode I256, U256 and the remaining value types ([#19](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/19))
 - [ ] Decoder tests against real XDR fixtures from the sample contract ([#17](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/17))
+- [ ] Upgrade to stellar-xdr 30 so events from the current protocol decode ([#32](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/32))
+- [ ] Support more than 5 contract IDs per listener ([#33](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/33))
 
 ## Phase 3: Access (in progress)
 
@@ -28,14 +30,16 @@ Goal: make indexed data easy to read.
 
 - [x] REST API: `GET /health` and `GET /events/:contract_id` with pagination and filters ([#4](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/4))
 - [ ] `/health` reports real database and ingestion status ([#23](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/23))
-- [ ] Web dashboard showing sync status and recent events
+- [ ] Configurable CORS for browser clients ([#36](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/36))
+- [ ] Web dashboard showing sync status and recent events ([#37](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/37))
 
 ## Phase 4: Production readiness (planned)
 
-- [ ] Ledger rollback handling
-- [ ] Backfill of history older than the RPC retention window
-- [ ] Metrics and health monitoring
-- [ ] Docker Compose setup for local development
+- [ ] Backfill of history older than the RPC retention window ([#40](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/40))
+- [ ] Prometheus metrics endpoint ([#39](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/39))
+- [ ] Dockerfile and Docker Compose setup for local development ([#38](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/38))
+- [ ] `RUST_LOG` controls log verbosity ([#34](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/34))
+- [ ] Server-appropriate release build profile ([#35](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/35))
 - [ ] Load testing with many contracts
 - [ ] Sample contract in its own crate ([#16](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/16))
 
