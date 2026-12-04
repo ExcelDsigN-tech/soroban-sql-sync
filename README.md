@@ -6,9 +6,8 @@
 A small, self-hosted Soroban event indexer written in Rust.
 Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
 
-> **Status: early development.** The schema, REST API, RPC listener and XDR decoder are merged.
-> Connecting them into a running pipeline is open work: writing decoded events to the database ([#18](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/18)), fixing the listener cursor ([#20](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/20)) and starting the listener from the binary
-> ([#22](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/22)). Until then the binary serves the [REST API](#rest-api) but does not index events. See [ROADMAP.md](./ROADMAP.md).
+> **Status: early development.** The binary runs the RPC listener and the REST API together, and the listener checkpoints its progress in PostgreSQL.
+> Decoded events are not written to the database yet ([#18](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/18)), and the listener cursor still needs fixing ([#20](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/20)), so the API has no events to return yet. See [ROADMAP.md](./ROADMAP.md).
 
 ## Why
 
@@ -97,7 +96,12 @@ Run the same checks CI runs:
 
 ## REST API
 
-The service starts an Axum API server on `API_ADDR` (`127.0.0.1:3000` by default).
+`cargo run` runs migrations, then starts two tasks in one process:
+
+- the **event listener**, which polls `SOROBAN_RPC_URL` every 5 seconds for events from `CONTRACT_IDS` and saves its progress in the `sync_state` table, so a restart resumes where it stopped;
+- the **REST API**, an Axum server on `API_ADDR` (`127.0.0.1:3000` by default).
+
+SIGINT (Ctrl+C) and SIGTERM (what Docker and Kubernetes send) stop both cleanly. If either task fails, the process logs the error and exits with a non-zero code.
 
 ### `GET /health`
 

@@ -20,12 +20,12 @@ Ingestion runs left to right; reads run from PostgreSQL to the API. The two halv
 
 ## Current state
 
-The components are merged but not yet connected. Today the binary runs migrations and serves the API; it does not index events.
+The binary runs migrations, then the listener and the API together. The listener polls and checkpoints, but decoded events are not written to PostgreSQL yet, so the API has nothing to return.
 
 | Piece | State | Issue that finishes it |
 |---|---|---|
 | Schema and migrations | Done | |
-| RPC listener | Built, never started by `main.rs` | #22 |
+| RPC listener | Started by `main.rs`; stops cleanly on SIGINT and SIGTERM | |
 | XDR decoder | Built, not called by the listener | #18 |
 | Writing events to PostgreSQL | Not built | #18 |
 | Checkpointing | Done, in its own `sync_state` table | |
@@ -35,7 +35,7 @@ The components are merged but not yet connected. Today the binary runs migration
 
 | Path | What it does |
 |---|---|
-| `src/main.rs` | Loads `.env`, reads config, opens a connection pool (10 connections), runs migrations, serves the API |
+| `src/main.rs` | Loads `.env`, reads config, opens a connection pool (10 connections), runs migrations, then runs the listener and the API until SIGINT or SIGTERM. Exits non-zero if either fails |
 | `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`. The `Debug` output redacts the database URL |
 | `src/types.rs` | Types shared between modules: `RawEvent`, `DecodedEvent`, and the API response shapes |
 | `src/ingest/listener.rs` | `EventListener`: polls `getEvents`, filters to the configured contracts, saves a checkpoint, retries with exponential backoff |
@@ -88,14 +88,13 @@ All of these have open issues; the ones marked P0 block a working pipeline.
 - The cursor jumps past events in a ledger that hits the 100-event limit, and can leave the RPC's ledger range (#20, P0).
 - More than 5 contract IDs makes every poll fail (#33).
 - XDR types come from `soroban-sdk` 22, which cannot decode newer address types (#32, P0).
-- The listener stops on Ctrl+C but not on SIGTERM (#22, P0).
 - Events older than the RPC's retention window (about 7 days) cannot be indexed (#40).
 
 ## Where to start
 
 Several issues build on each other. Each one's first line says what it depends on.
 
-- **Ingestion pipeline:** #20 and #18. #22 can go in parallel.
+- **Ingestion pipeline:** #20 and #18.
 - **Decoder:** #16, then #32, then #17 and #19.
-- **API and docs:** #23 after #22; #36, #39, #45 and #46 are independent.
+- **API and docs:** #23; #36, #39, #45 and #46 are independent.
 - **First contribution:** issues labelled `good first issue` need no knowledge of the ingestion code.

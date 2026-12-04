@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::types::RawEvent;
 use anyhow::Result;
 use sqlx::PgPool;
+use std::future::Future;
 use std::time::Duration;
 use stellar_rpc_client::{Client, Event, EventStart, EventType};
 use tokio::time::sleep;
@@ -160,7 +161,9 @@ impl EventListener {
         Ok(raw_events)
     }
 
-    pub async fn run(&self) -> Result<()> {
+    /// Polls until `shutdown` completes. Shutdown also interrupts the wait
+    /// between polls and the retry backoff.
+    pub async fn run(&self, shutdown: impl Future<Output = ()>) -> Result<()> {
         info!(
             rpc_url = %self.config.soroban_rpc_url,
             contracts = ?self.config.contract_ids,
@@ -170,39 +173,41 @@ impl EventListener {
         let client = Client::new(&self.config.soroban_rpc_url)?;
         let mut cursor_ledger: Option<u32> = None;
         let mut consecutive_failures: u32 = 0;
+        tokio::pin!(shutdown);
 
         loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("Shutdown signal received; stopping EventListener gracefully");
-                    break;
-                }
-                poll_res = self.poll_once(&client, &mut cursor_ledger) => {
-                    match poll_res {
-                        Ok(events) => {
-                            consecutive_failures = 0;
-                            if !events.is_empty() {
-                                info!(count = events.len(), "Processed batch of contract events");
-                            }
-                            sleep(self.poll_interval).await;
+            let delay = tokio::select! {
+                _ = &mut shutdown => break,
+                poll_res = self.poll_once(&client, &mut cursor_ledger) => match poll_res {
+                    Ok(events) => {
+                        consecutive_failures = 0;
+                        if !events.is_empty() {
+                            info!(count = events.len(), "Processed batch of contract events");
                         }
-                        Err(err) => {
-                            consecutive_failures = consecutive_failures.saturating_add(1);
-                            let delay = self.backoff_duration(consecutive_failures);
-                            warn!(
-                                attempt = consecutive_failures,
-                                backoff_ms = delay.as_millis() as u64,
-                                error = %err,
-                                "Transient Soroban RPC poll failure; retrying after backoff"
-                            );
-                            error!("RPC poll error details: {err:#}");
-                            sleep(delay).await;
-                        }
+                        self.poll_interval
                     }
-                }
+                    Err(err) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let delay = self.backoff_duration(consecutive_failures);
+                        warn!(
+                            attempt = consecutive_failures,
+                            backoff_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "Transient Soroban RPC poll failure; retrying after backoff"
+                        );
+                        error!("RPC poll error details: {err:#}");
+                        delay
+                    }
+                },
+            };
+
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = sleep(delay) => {}
             }
         }
 
+        info!("EventListener stopped");
         Ok(())
     }
 }
