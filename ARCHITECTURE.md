@@ -8,7 +8,7 @@ Soroban SQL Sync is one Rust binary that does two jobs: it pulls contract events
 flowchart LR
     RPC[Soroban RPC<br/>getEvents] -->|Event| L[ingest::listener<br/>EventListener]
     L -->|RawEvent| D[ingest::decoder<br/>XdrDecoder]
-    D -->|DecodedEvent| W[write path<br/>not built yet, issue 18]
+    D -->|DecodedEvent| W[storage::repository<br/>store_events]
     W --> PG[(PostgreSQL)]
     L -->|checkpoint| PG
     PG --> R[storage::repository<br/>EventRepository]
@@ -20,14 +20,14 @@ Ingestion runs left to right; reads run from PostgreSQL to the API. The two halv
 
 ## Current state
 
-The binary runs migrations, then the listener and the API together. The listener polls and checkpoints, but decoded events are not written to PostgreSQL yet, so the API has nothing to return.
+The pipeline runs end to end: the binary runs migrations, then the listener and the API together. The listener fetches, decodes and stores events, then checkpoints, and the API serves what was stored.
 
 | Piece | State | Issue that finishes it |
 |---|---|---|
 | Schema and migrations | Done | |
 | RPC listener | Started by `main.rs`; stops cleanly on SIGINT and SIGTERM | |
-| XDR decoder | Built, not called by the listener | #18 |
-| Writing events to PostgreSQL | Not built | #18 |
+| XDR decoder | Called on every batch; newer address types fail to decode | #32 |
+| Writing events to PostgreSQL | Done, idempotent on the RPC event id | |
 | Checkpointing | Done, in its own `sync_state` table | |
 | REST API | Done; `/health` reports fixed values | #23 |
 
@@ -41,7 +41,7 @@ The binary runs migrations, then the listener and the API together. The listener
 | `src/ingest/listener.rs` | `EventListener`: polls `getEvents`, filters to the configured contracts, saves a checkpoint, retries with exponential backoff |
 | `src/ingest/decoder.rs` | `XdrDecoder`: turns a `RawEvent`'s base64 XDR into JSON. `scval_to_json` maps each `ScVal` type |
 | `src/storage/models.rs` | Row structs for the three tables |
-| `src/storage/repository.rs` | `EventRepository`: the read queries the API uses, with filters built by `QueryBuilder` |
+| `src/storage/repository.rs` | `EventRepository`: `store_events` for ingestion, and the read queries the API uses, with filters built by `QueryBuilder` |
 | `src/api/handlers.rs` | Router, `/health`, `/events/{contract_id}`, query validation, correlation-id middleware |
 | `src/api/errors.rs` | `ApiError` and its JSON error body |
 | `src/contracts/` | Sample Soroban contract that emits the documented events. Compiled into the binary for its tests only; moving out in #16 |
@@ -55,7 +55,7 @@ The binary runs migrations, then the listener and the API together. The listener
 3. **Checkpoint.** The listener saves the highest ledger it saw to the single-row `sync_state` table and moves its cursor past it. On restart it resumes from there. See [Known problems](#known-problems) for the cursor issue that remains.
 4. **Decode.** `XdrDecoder::decode` accepts the JSON envelope, a base64 `ContractEvent`, or a bare `ScVal`. The output is `{topics, value}` as JSON. `event_type` is the first topic if it is a string (usually the event's symbol name, such as `transfer`), otherwise `contract_event`.
 5. **Failures.** RPC errors back off exponentially from 1 to 30 seconds and the loop continues. `decode_non_fatal` never fails: an event it cannot decode becomes `event_type = "decode_error"` with the error and the raw payload, so one bad event cannot stop ingestion.
-6. **Write.** Not built. #18 adds it: decode every event in a batch and write it, with its ledger row, in one transaction, keyed by the RPC event id so a replay after a restart does not insert duplicates.
+6. **Write.** Before checkpointing, `EventRepository::store_events` writes the batch in one transaction: a `ledgers` row per ledger (sequence and close time; `getEvents` gives no hash, so it stays null), then each event keyed by its RPC event id with `ON CONFLICT DO NOTHING`. Topics go to `topics` as a JSON array and the value to `data`. If the write fails, the checkpoint is not saved and the batch is fetched again; events already stored are skipped.
 
 How values are encoded (128-bit integers as decimal strings, bytes as hex, addresses as strkeys) is specified in [docs/event-schema.md](./docs/event-schema.md).
 
@@ -69,8 +69,8 @@ How values are encoded (128-bit integers as decimal strings, bytes as hex, addre
 
 Defined in `migrations/`; documented in [migrations/README.md](./migrations/README.md).
 
-- `ledgers`: one row per ledger, unique on `sequence`.
-- `contract_events`: one row per event, with decoded `data` as `JSONB`. It references `ledgers(sequence)`, so a ledger row must exist before its events are written. Indexed on contract, ledger, type and creation time.
+- `ledgers`: one row per ledger that has stored events, unique on `sequence`. `hash` is null for rows written by ingestion.
+- `contract_events`: one row per event, unique on the RPC `event_id`, with decoded `data` as `JSONB`. It references `ledgers(sequence)`, so a ledger row must exist before its events are written. Indexed on contract, ledger, type and creation time.
 - `transaction_meta`: reserved for per-transaction data; nothing writes to it yet.
 - `sync_state`: the listener's checkpoint, one row. Its `cursor` column is reserved for paging with the RPC cursor (#20).
 
@@ -94,7 +94,7 @@ All of these have open issues; the ones marked P0 block a working pipeline.
 
 Several issues build on each other. Each one's first line says what it depends on.
 
-- **Ingestion pipeline:** #20 and #18.
+- **Ingestion pipeline:** #20.
 - **Decoder:** #16, then #32, then #17 and #19.
 - **API and docs:** #23; #36, #39, #45 and #46 are independent.
 - **First contribution:** issues labelled `good first issue` need no knowledge of the ingestion code.

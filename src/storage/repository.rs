@@ -1,5 +1,7 @@
 use crate::storage::models::ContractEvent;
+use crate::types::{DecodedEvent, RawEvent};
 use anyhow::Result;
+use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,6 +88,61 @@ impl EventRepository {
             .await?;
         Ok(row)
     }
+
+    /// Writes a batch of decoded events and their ledger rows in one
+    /// transaction. Events already stored (same RPC event id) are skipped, so
+    /// replaying a batch is safe. Returns how many events were newly stored.
+    pub async fn store_events(&self, events: &[(RawEvent, DecodedEvent)]) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let mut stored = 0;
+
+        for (raw, decoded) in events {
+            let ledger_seq = i64::try_from(raw.ledger_seq)?;
+
+            // getEvents gives no ledger hash, so it stays NULL.
+            sqlx::query(
+                r#"INSERT INTO ledgers (sequence, timestamp)
+                   VALUES ($1, $2::timestamptz)
+                   ON CONFLICT (sequence) DO NOTHING"#,
+            )
+            .bind(ledger_seq)
+            .bind(&raw.ledger_closed_at)
+            .execute(&mut *tx)
+            .await?;
+
+            let (topics, data) = split_topics(&decoded.data);
+            stored += sqlx::query(
+                r#"INSERT INTO contract_events
+                       (event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7)
+                   ON CONFLICT (event_id) DO NOTHING"#,
+            )
+            .bind(&raw.event_id)
+            .bind(ledger_seq)
+            .bind(&raw.tx_hash)
+            .bind(&raw.contract_id)
+            .bind(&decoded.event_type)
+            .bind(topics)
+            .bind(data)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+
+        tx.commit().await?;
+        Ok(stored)
+    }
+}
+
+/// The decoder returns `{topics, value}`. Topics go to the `topics` column as
+/// a JSON string and the value to `data`, as documented in
+/// docs/event-schema.md. Anything else (such as a `decode_error` body with the
+/// error and raw payload) is stored whole in `data`.
+fn split_topics(data: &Value) -> (Option<String>, &Value) {
+    match (data.get("topics"), data.get("value")) {
+        (Some(topics), Some(value)) => (Some(topics.to_string()), value),
+        _ => (None, data),
+    }
 }
 
 fn push_event_filters(query: &mut QueryBuilder<Postgres>, filters: &EventFilters) {
@@ -99,5 +156,88 @@ fn push_event_filters(query: &mut QueryBuilder<Postgres>, filters: &EventFilters
 
     if let Some(event_type) = filters.event_type.as_deref() {
         query.push(" AND event_type = ").push_bind(event_type);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::decoder::XdrDecoder;
+
+    fn raw(event_id: &str, ledger_seq: u64, payload: &str) -> RawEvent {
+        RawEvent {
+            event_id: event_id.to_string(),
+            ledger_seq,
+            ledger_closed_at: "2026-04-17T00:00:00Z".to_string(),
+            tx_hash: format!("tx-{event_id}"),
+            contract_id: "CCONTRACT1".to_string(),
+            xdr_payload: payload.to_string(),
+        }
+    }
+
+    // Database tests are ignored by default. CI runs them against PostgreSQL;
+    // locally, set DATABASE_URL and run `cargo test -- --include-ignored`.
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn storing_a_batch_twice_keeps_one_copy_and_stores_decode_errors(pool: PgPool) {
+        // Topic: Symbol("transfer"); value: U32(25).
+        let transfer = serde_json::json!({
+            "id": "0000000120-0000000001",
+            "type": "contract",
+            "topic": ["AAAADwAAAAh0cmFuc2Zlcg=="],
+            "value": "AAAAAwAAABk=",
+        })
+        .to_string();
+        let decoder = XdrDecoder::new();
+        let batch: Vec<(RawEvent, DecodedEvent)> = [
+            raw("0000000120-0000000001", 120, &transfer),
+            raw("0000000121-0000000001", 121, "not-valid-xdr"),
+        ]
+        .into_iter()
+        .map(|r| {
+            let decoded = decoder.decode_non_fatal(&r);
+            (r, decoded)
+        })
+        .collect();
+
+        let repo = EventRepository::new(pool.clone());
+        assert_eq!(repo.store_events(&batch).await.unwrap(), 2);
+        assert_eq!(repo.store_events(&batch).await.unwrap(), 0);
+
+        let rows: Vec<(String, String, Option<String>, Value)> = sqlx::query_as(
+            "SELECT event_id, event_type, topics, data FROM contract_events ORDER BY event_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let (_, event_type, topics, data) = &rows[0];
+        assert_eq!(event_type, "transfer");
+        assert_eq!(topics.as_deref(), Some(r#"["transfer"]"#));
+        assert_eq!(data, &serde_json::json!(25));
+
+        let (_, event_type, topics, data) = &rows[1];
+        assert_eq!(event_type, "decode_error");
+        assert_eq!(topics, &None);
+        assert_eq!(data["raw_payload"], "not-valid-xdr");
+
+        let ledgers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledgers WHERE hash IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ledgers, 2);
+
+        // The API reads what ingestion wrote.
+        let filters = EventFilters {
+            limit: 10,
+            ..Default::default()
+        };
+        let events = repo
+            .get_events_by_contract_filtered("CCONTRACT1", &filters)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(repo.get_latest_ledger().await.unwrap(), Some(121));
     }
 }

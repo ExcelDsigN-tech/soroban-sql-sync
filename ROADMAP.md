@@ -15,7 +15,7 @@ Goal: index live events from a Soroban RPC endpoint into PostgreSQL.
 
 - [x] Soroban RPC event listener with checkpointing and retry ([#2](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/2))
 - [x] XDR decoding into JSON-friendly structures ([#3](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/3))
-- [ ] Write decoded events to the database idempotently, so restarts do not create duplicates ([#18](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/18))
+- [x] Write decoded events to the database idempotently, so restarts do not create duplicates ([#18](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/18))
 - [ ] Page the listener with the RPC cursor and stay inside the RPC ledger range ([#20](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/20))
 - [x] Store the sync checkpoint in its own table ([#21](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/21))
 - [x] Start the listener from the binary and handle SIGTERM ([#22](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/22))

@@ -231,7 +231,9 @@ mod tests {
             .unwrap();
 
         let raw = RawEvent {
+            event_id: "0000000042-0000000001".to_string(),
             ledger_seq: 42,
+            ledger_closed_at: "2026-04-17T00:00:00Z".to_string(),
             tx_hash: "tx-abc".to_string(),
             contract_id: "CCONTRACT".to_string(),
             xdr_payload: json!({
@@ -255,7 +257,9 @@ mod tests {
     fn test_decode_non_fatal_handles_malformed_xdr_gracefully() {
         let decoder = XdrDecoder::new();
         let bad_raw = RawEvent {
+            event_id: "0000000099-0000000001".to_string(),
             ledger_seq: 99,
+            ledger_closed_at: "2026-04-17T00:00:00Z".to_string(),
             tx_hash: "tx-bad".to_string(),
             contract_id: "CCONTRACT".to_string(),
             xdr_payload: "!!!not-valid-base64-xdr!!!".to_string(),

@@ -20,7 +20,7 @@ sqlx migrate run
 
 ## Schema
 
-Defined in `20260417000000_init_schema.sql`, plus `sync_state` from `20261204000000_sync_state.sql`.
+Defined in `20260417000000_init_schema.sql`, plus `sync_state` from `20261204000000_sync_state.sql` and the event id from `20261205000000_contract_event_id.sql`.
 
 ### `ledgers`
 One row per synced Stellar ledger.
@@ -29,7 +29,7 @@ One row per synced Stellar ledger.
 |--------|------|-------|
 | `id` | `BIGSERIAL` | Primary key |
 | `sequence` | `BIGINT` | Ledger sequence (unique) |
-| `hash` | `VARCHAR(255)` | Ledger hash (unique) |
+| `hash` | `VARCHAR(255)` | Ledger hash (unique), nullable: `getEvents` does not return it, so ledgers written by ingestion leave it empty |
 | `timestamp` | `TIMESTAMPTZ` | Ledger close time |
 | `tx_count` | `INT` | Defaults to 0 |
 | `created_at` | `TIMESTAMPTZ` | Row insert time |
@@ -42,15 +42,16 @@ One row per Soroban contract event.
 | Column | Type | Notes |
 |--------|------|-------|
 | `id` | `BIGSERIAL` | Primary key |
+| `event_id` | `TEXT` | RPC event id from `getEvents` (unique), so a replayed batch inserts each event once |
 | `ledger_seq` | `BIGINT` | FK to `ledgers.sequence`, cascades on delete |
 | `tx_hash` | `VARCHAR(255)` | Parent transaction |
 | `contract_id` | `VARCHAR(255)` | Soroban contract address |
 | `event_type` | `VARCHAR(255)` | Nullable |
-| `topics` | `TEXT` | Nullable |
-| `data` | `JSONB` | Decoded event payload, nullable |
+| `topics` | `TEXT` | Decoded topics as a JSON array string; null for `decode_error` rows |
+| `data` | `JSONB` | Decoded event value; for `decode_error` rows, the error and the raw payload |
 | `created_at` | `TIMESTAMPTZ` | Row insert time |
 
-Indexes: `contract_id`, `ledger_seq`, `created_at`, `event_type`
+Indexes: `contract_id`, `ledger_seq`, `created_at`, `event_type`, `event_id` (unique)
 
 ### `transaction_meta`
 Metadata for transactions that contain contract events.
