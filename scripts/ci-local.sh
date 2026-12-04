@@ -2,7 +2,7 @@
 # Run the ci.yml checks locally, area by area.
 # Usage: ./scripts/ci-local.sh <area...>
 # Areas: check fmt clippy test migrate
-#   all   check fmt clippy test (no external services)
+#   all   check fmt clippy test (database tests run only if DATABASE_URL is set)
 #   full  all + migrate (needs PostgreSQL and sqlx-cli)
 #   fix   apply the auto-fixers (cargo fmt, clippy --fix)
 # migrate uses $DATABASE_URL, or a local default matching ci.yml.
@@ -33,7 +33,15 @@ area() {
 run_check()   { cd "$ROOT"; step check "cargo check --all-targets"; cargo check --all-targets; }
 run_fmt()     { cd "$ROOT"; step fmt "cargo fmt --all -- --check"; cargo fmt --all -- --check; }
 run_clippy()  { cd "$ROOT"; step clippy "cargo clippy --all-targets -- -D warnings"; cargo clippy --all-targets -- -D warnings; }
-run_test()    { cd "$ROOT"; step test "cargo test --all-targets"; cargo test --all-targets; }
+run_test() {
+  cd "$ROOT"
+  # Database tests are #[ignore]d unless DATABASE_URL points at a PostgreSQL server.
+  if [ -n "${DATABASE_URL:-}" ]; then
+    step test "cargo test --all-targets -- --include-ignored"; cargo test --all-targets -- --include-ignored
+  else
+    step test "cargo test --all-targets (database tests skipped: DATABASE_URL unset)"; cargo test --all-targets
+  fi
+}
 
 run_migrate() {
   cd "$ROOT"

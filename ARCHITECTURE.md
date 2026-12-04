@@ -28,7 +28,7 @@ The components are merged but not yet connected. Today the binary runs migration
 | RPC listener | Built, never started by `main.rs` | #22 |
 | XDR decoder | Built, not called by the listener | #18 |
 | Writing events to PostgreSQL | Not built | #18 |
-| Checkpointing | Works, but stores fake rows in `ledgers` | #21 |
+| Checkpointing | Done, in its own `sync_state` table | |
 | REST API | Done; `/health` reports fixed values | #23 |
 
 ## Modules
@@ -52,7 +52,7 @@ The components are merged but not yet connected. Today the binary runs migration
 
 1. **Poll.** `EventListener::run` loops `poll_once` every 5 seconds. The first poll starts from the saved checkpoint plus one, or from the RPC's latest ledger if there is none. Each request asks for up to 100 contract events for the configured contract IDs.
 2. **Filter.** `filter_watched_events` keeps events whose contract is in `CONTRACT_IDS` and wraps each one as a `RawEvent`. Its `xdr_payload` is a JSON envelope `{id, type, topic, value}` where `topic` and `value` are base64 XDR `ScVal`s.
-3. **Checkpoint.** The listener saves the highest ledger it saw and moves its cursor past it. See [Known problems](#known-problems) for why this needs to change.
+3. **Checkpoint.** The listener saves the highest ledger it saw to the single-row `sync_state` table and moves its cursor past it. On restart it resumes from there. See [Known problems](#known-problems) for the cursor issue that remains.
 4. **Decode.** `XdrDecoder::decode` accepts the JSON envelope, a base64 `ContractEvent`, or a bare `ScVal`. The output is `{topics, value}` as JSON. `event_type` is the first topic if it is a string (usually the event's symbol name, such as `transfer`), otherwise `contract_event`.
 5. **Failures.** RPC errors back off exponentially from 1 to 30 seconds and the loop continues. `decode_non_fatal` never fails: an event it cannot decode becomes `event_type = "decode_error"` with the error and the raw payload, so one bad event cannot stop ingestion.
 6. **Write.** Not built. #18 adds it: decode every event in a batch and write it, with its ledger row, in one transaction, keyed by the RPC event id so a replay after a restart does not insert duplicates.
@@ -67,11 +67,12 @@ How values are encoded (128-bit integers as decimal strings, bytes as hex, addre
 
 ## Database
 
-Defined in `migrations/20260417000000_init_schema.sql`; documented in [migrations/README.md](./migrations/README.md).
+Defined in `migrations/`; documented in [migrations/README.md](./migrations/README.md).
 
 - `ledgers`: one row per ledger, unique on `sequence`.
 - `contract_events`: one row per event, with decoded `data` as `JSONB`. It references `ledgers(sequence)`, so a ledger row must exist before its events are written. Indexed on contract, ledger, type and creation time.
 - `transaction_meta`: reserved for per-transaction data; nothing writes to it yet.
+- `sync_state`: the listener's checkpoint, one row. Its `cursor` column is reserved for paging with the RPC cursor (#20).
 
 ## Design decisions
 
@@ -85,7 +86,6 @@ Defined in `migrations/20260417000000_init_schema.sql`; documented in [migration
 All of these have open issues; the ones marked P0 block a working pipeline.
 
 - The cursor jumps past events in a ledger that hits the 100-event limit, and can leave the RPC's ledger range (#20, P0).
-- Checkpoints are fake `ledgers` rows that will collide with real ones (#21).
 - More than 5 contract IDs makes every poll fail (#33).
 - XDR types come from `soroban-sdk` 22, which cannot decode newer address types (#32, P0).
 - The listener stops on Ctrl+C but not on SIGTERM (#22, P0).
@@ -95,7 +95,7 @@ All of these have open issues; the ones marked P0 block a working pipeline.
 
 Several issues build on each other. Each one's first line says what it depends on.
 
-- **Ingestion pipeline:** #21, then #20 and #18. #22 can go in parallel.
+- **Ingestion pipeline:** #20 and #18. #22 can go in parallel.
 - **Decoder:** #16, then #32, then #17 and #19.
-- **API and docs:** #23 after #21 and #22; #36, #39, #45 and #46 are independent.
+- **API and docs:** #23 after #22; #36, #39, #45 and #46 are independent.
 - **First contribution:** issues labelled `good first issue` need no knowledge of the ingestion code.

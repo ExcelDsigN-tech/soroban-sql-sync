@@ -64,7 +64,11 @@ mod tests {
     #[test]
     fn test_config_from_env() {
         env::remove_var("API_ADDR");
-        env::set_var("DATABASE_URL", "postgres://localhost/test");
+        // Keep a real DATABASE_URL: the env is process-wide, and the database
+        // tests (`#[sqlx::test]`) running in parallel read it to connect.
+        if env::var("DATABASE_URL").is_err() {
+            env::set_var("DATABASE_URL", "postgres://localhost/test");
+        }
         env::set_var("SOROBAN_RPC_URL", "https://soroban-rpc.stellar.org");
         env::set_var("CONTRACT_IDS", "CA123,CA456");
 

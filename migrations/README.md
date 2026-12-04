@@ -20,7 +20,7 @@ sqlx migrate run
 
 ## Schema
 
-Defined in `20260417000000_init_schema.sql`.
+Defined in `20260417000000_init_schema.sql`, plus `sync_state` from `20261204000000_sync_state.sql`.
 
 ### `ledgers`
 One row per synced Stellar ledger.
@@ -66,6 +66,16 @@ Metadata for transactions that contain contract events.
 | `created_at` | `TIMESTAMPTZ` | Row insert time |
 
 Indexes: `tx_hash`, `ledger_seq`, `status`
+
+### `sync_state`
+The listener's checkpoint. Always a single row (`id = 1`).
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | `SMALLINT` | Primary key, always 1 |
+| `cursor` | `TEXT` | RPC paging cursor, nullable; not used yet |
+| `last_ledger` | `BIGINT` | Highest ledger the listener has processed |
+| `updated_at` | `TIMESTAMPTZ` | Last checkpoint write |
 
 ## Adding a New Migration
 
