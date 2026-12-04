@@ -184,6 +184,8 @@ docs/            event schema spec (event-schema.md)
 fixtures/        sample event fixtures
 ```
 
+How the listener, decoder, database and API fit together is described in [ARCHITECTURE.md](./ARCHITECTURE.md).
+
 Contracts that want their events indexed cleanly should follow the [event schema](./docs/event-schema.md).
 
 ## Contributing
