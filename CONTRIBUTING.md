@@ -7,6 +7,7 @@ Thank you for your interest in contributing to **Soroban SQL Sync**! This docume
 - Ensure you have [Rust](https://www.rust-lang.org/) and [PostgreSQL](https://www.postgresql.org/) installed
 - Have a GitHub account and [Git](https://git-scm.com/) configured locally
 - Review [ROADMAP.md](./ROADMAP.md) to understand the project phases and priorities
+- Read [ARCHITECTURE.md](./ARCHITECTURE.md) for how the code fits together and which issues depend on each other
 
 By participating you agree to follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
 
