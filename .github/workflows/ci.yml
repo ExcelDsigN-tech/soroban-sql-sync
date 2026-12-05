@@ -5,6 +5,9 @@ on:
     branches: [main, "feat/**"]
   pull_request:
     branches: [main]
+  # Nightly run catches breakage from new stable Rust or dependency releases.
+  schedule:
+    - cron: "7 3 * * *"
 
 permissions:
   contents: read
