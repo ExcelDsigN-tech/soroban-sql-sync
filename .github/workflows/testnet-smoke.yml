@@ -1,0 +1,117 @@
+name: Testnet smoke
+
+# Every night, run the real binary against the public testnet RPC and check
+# that events flow all the way into PostgreSQL and back out of the API.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/testnet-smoke.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/soroban_sql_sync
+  SOROBAN_RPC_URL: https://soroban-testnet.stellar.org
+  # Native XLM Stellar Asset Contract on testnet: busy enough to always have events.
+  CONTRACT_IDS: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+  API_ADDR: 127.0.0.1:3000
+  RUST_LOG: info
+
+jobs:
+  smoke:
+    name: testnet smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: soroban_sql_sync
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (still installs the latest stable Rust)
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-smoke-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Run migrations by starting the binary once
+        run: |
+          ./target/debug/soroban-sql-sync > first-run.log 2>&1 &
+          pid=$!
+          for _ in $(seq 60); do
+            curl -sf http://$API_ADDR/health > /dev/null && break
+            sleep 1
+          done
+          kill -TERM "$pid"
+          wait "$pid"
+
+      - name: Rewind the checkpoint 1000 ledgers so there is history to index
+        run: |
+          latest=$(curl -sf -X POST "$SOROBAN_RPC_URL" -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"getLatestLedger"}' | jq -r .result.sequence)
+          echo "latest testnet ledger: $latest"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "
+            DELETE FROM contract_events; DELETE FROM ledgers;
+            INSERT INTO sync_state (id, last_ledger) VALUES (1, $((latest - 1000)))
+            ON CONFLICT (id) DO UPDATE SET last_ledger = EXCLUDED.last_ledger;"
+
+      - name: Index for 90 seconds, then shut down with SIGTERM
+        run: |
+          ./target/debug/soroban-sql-sync > run.log 2>&1 &
+          pid=$!
+          sleep 90
+          curl -sf http://$API_ADDR/health | tee health.json
+          echo
+          curl -sf "http://$API_ADDR/events/$CONTRACT_IDS?page_size=5" > events.json
+          kill -TERM "$pid"
+          wait "$pid"   # non-zero exit fails the job
+
+      - name: Check what was stored
+        run: |
+          q() { psql "$DATABASE_URL" -tAc "$1"; }
+          stored=$(q "SELECT COUNT(*) FROM contract_events")
+          errors=$(q "SELECT COUNT(*) FROM contract_events WHERE event_type = 'decode_error'")
+          ledgers=$(q "SELECT COUNT(*) FROM ledgers")
+          api=$(jq '.events | length' events.json)
+          {
+            echo "## Testnet smoke"
+            echo "| check | value |"
+            echo "|---|---|"
+            echo "| events stored | $stored |"
+            echo "| decode errors | $errors |"
+            echo "| ledgers stored | $ledgers |"
+            echo "| events returned by API | $api |"
+            echo "| health | \`$(cat health.json)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$stored" -gt 0 || { echo "no events stored"; exit 1; }
+          test "$api" -gt 0 || { echo "API returned no events"; exit 1; }
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: "*.log"
+          if-no-files-found: ignore
