@@ -58,8 +58,8 @@ npm run typecheck
 **Indexer health**, from `GET /health`:
 
 - `status`, `database` and `ingestion`, each coloured by value: green for
-  healthy values such as `ok` and `connected`, amber for `idle` or `degraded`,
-  red for failures such as `disconnected`. Values it does not know are shown
+  healthy values such as `ok` and `connected`, amber for `degraded`,
+  red for failures such as `stalled` or `unavailable`. Values it does not know are shown
   as-is in grey.
 - `latest_ledger`, the highest ledger stored, or "none yet".
 - A loading state while the request runs, and an error state with the API's

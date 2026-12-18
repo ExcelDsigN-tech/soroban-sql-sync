@@ -33,7 +33,7 @@ Goal: index live events from a Soroban RPC endpoint into PostgreSQL.
 Goal: make indexed data easy to read.
 
 - [x] REST API: `GET /health` and `GET /events/:contract_id` with pagination and filters ([#4](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/4))
-- [ ] `/health` reports real database and ingestion status ([#23](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/23))
+- [x] `/health` reports real database and ingestion status ([#23](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/23))
 - [x] Configurable CORS for browser clients ([#36](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/36))
 - [ ] Web dashboard showing sync status and recent events ([#37](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/37))
   - [x] App setup with a health widget ([#72](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/72))

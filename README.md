@@ -131,7 +131,16 @@ SIGINT (Ctrl+C) and SIGTERM (what Docker and Kubernetes send) stop both cleanly.
 
 ### `GET /health`
 
-Returns API, database, ingestion, and latest synced ledger status.
+Reports the real state of the database and the event listener.
+
+| Field | Values |
+|-------|--------|
+| `status` | `ok`; `degraded` when ingestion is stalled or stopped; `unavailable` when the database is |
+| `database` | `connected`, or `unavailable` when it does not answer within 2 seconds |
+| `ingestion` | `running`; `stalled` when the listener has not saved a checkpoint for 60 seconds, for example because the RPC is failing; `stopped` when the listener is not running |
+| `latest_ledger` | Highest ledger with stored events, or `null` when there is none or the database is unavailable |
+
+The response is `503 Service Unavailable` when the database is unavailable and `200 OK` otherwise, because stored events can still be read while ingestion is stalled. To alert on ingestion, check the `ingestion` field.
 
 Example response:
 
@@ -139,7 +148,7 @@ Example response:
 {
   "status": "ok",
   "database": "connected",
-  "ingestion": "idle",
+  "ingestion": "running",
   "latest_ledger": 123456
 }
 ```

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `GET /health` checks the database and the listener instead of returning fixed values, and answers 503 when the database is unavailable (#23).
 - The listener pages `getEvents` with the RPC cursor, so a ledger with more events than one page is read completely, including across restarts (#65).
 - The first `startLedger` is clamped to the RPC's ledger range. An empty poll no longer fails the next one, and a checkpoint older than the retention window resumes from the oldest ledger with a warning (#66).
 - Docs that no longer matched the code: the CONTRIBUTING commit format and the `RUST_LOG` note in `.env.example` (#83).

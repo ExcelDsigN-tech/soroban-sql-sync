@@ -65,6 +65,8 @@ How values are encoded (128-bit integers as decimal strings, bytes as hex, addre
 
 `GET /events/{contract_id}` validates the query first (`page` at least 1, `page_size` 1 to 500, `from_ledger` not above `to_ledger`, no offset overflow), then runs a filtered select and a matching count. Every response carries an `x-correlation-id` header, taken from the request or generated, and errors use one JSON shape: `{error, code}`.
 
+`GET /health` runs `SELECT 1` with a 2 second timeout and answers 503 if it fails. Ingestion is `stopped` when the listener is not running in this process (`ListenerStatus`), `stalled` when `sync_state.updated_at` is more than 60 seconds old, and otherwise `running`.
+
 ### Backfill and live ingestion
 
 The `backfill` command reads Galexie ledger-close metadata, extracts events for

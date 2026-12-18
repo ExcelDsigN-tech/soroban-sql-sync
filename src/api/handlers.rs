@@ -1,5 +1,6 @@
 use crate::{
     api::errors::ApiError,
+    ingest::ListenerStatus,
     storage::{ContractEvent, EventFilters, EventRepository},
     types::HealthResponse,
 };
@@ -8,7 +9,7 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderName, HeaderValue, Method, Request},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -22,7 +23,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -30,10 +31,24 @@ use tower_http::{
 };
 use tracing::Instrument;
 
+/// How long `/health` waits for the database before reporting it unavailable.
+const HEALTH_DB_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Ingestion is stalled when no checkpoint was saved for this long. An idle
+/// listener saves one every 5 seconds; one retrying a failing RPC waits up to
+/// 30 seconds between attempts.
+const STALLED_AFTER: Duration = Duration::from_secs(60);
+
 static CORRELATION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[async_trait]
 pub trait EventStore: Send + Sync {
+    /// Checks that the store answers.
+    async fn ping(&self) -> Result<()>;
+
+    /// Time since the listener last saved its checkpoint, if it ever did.
+    async fn checkpoint_age(&self) -> Result<Option<Duration>>;
+
     async fn latest_ledger(&self) -> Result<Option<i64>>;
 
     async fn events_by_contract(
@@ -51,6 +66,14 @@ pub trait EventStore: Send + Sync {
 
 #[async_trait]
 impl EventStore for EventRepository {
+    async fn ping(&self) -> Result<()> {
+        EventRepository::ping(self).await
+    }
+
+    async fn checkpoint_age(&self) -> Result<Option<Duration>> {
+        EventRepository::checkpoint_age(self).await
+    }
+
     async fn latest_ledger(&self) -> Result<Option<i64>> {
         self.get_latest_ledger().await
     }
@@ -77,20 +100,26 @@ impl EventStore for EventRepository {
 #[derive(Clone)]
 pub struct ApiState {
     store: Arc<dyn EventStore>,
+    listener: ListenerStatus,
 }
 
 impl ApiState {
-    pub fn new(store: Arc<dyn EventStore>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<dyn EventStore>, listener: ListenerStatus) -> Self {
+        Self { store, listener }
     }
 }
 
-pub fn create_router(pool: PgPool, cors_origins: &[HeaderValue]) -> Router {
-    create_router_with_store(Arc::new(EventRepository::new(pool)), cors_origins)
+pub fn create_router(
+    pool: PgPool,
+    listener: ListenerStatus,
+    cors_origins: &[HeaderValue],
+) -> Router {
+    create_router_with_store(Arc::new(EventRepository::new(pool)), listener, cors_origins)
 }
 
 pub fn create_router_with_store(
     store: Arc<dyn EventStore>,
+    listener: ListenerStatus,
     cors_origins: &[HeaderValue],
 ) -> Router {
     let router = Router::new()
@@ -100,7 +129,7 @@ pub fn create_router_with_store(
         // carries the header like any other response.
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(middleware::from_fn(correlation_id_middleware))
-        .with_state(ApiState::new(store));
+        .with_state(ApiState::new(store, listener));
 
     // Outermost, so error responses are readable by the browser client too.
     if cors_origins.is_empty() {
@@ -138,20 +167,64 @@ struct EventListResponse {
     events: Vec<ContractEvent>,
 }
 
-async fn health(State(state): State<ApiState>) -> Result<Json<HealthResponse>, ApiError> {
-    let latest_ledger = state
-        .store
-        .latest_ledger()
-        .await
-        .map_err(ApiError::Internal)?
-        .and_then(|ledger| u64::try_from(ledger).ok());
+/// Reports the real state of the database and the listener. Only an unreachable
+/// database is a 503: without the listener, stored events are still served.
+async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthResponse>) {
+    let running_for = state.listener.running_for();
+    let checks = async {
+        state.store.ping().await?;
+        let latest_ledger = state.store.latest_ledger().await?;
+        anyhow::Ok((latest_ledger, state.store.checkpoint_age().await?))
+    };
 
-    Ok(Json(HealthResponse {
-        status: "ok".to_string(),
-        database: "connected".to_string(),
-        ingestion: "idle".to_string(),
-        latest_ledger,
-    }))
+    let error = match tokio::time::timeout(HEALTH_DB_TIMEOUT, checks).await {
+        Ok(Ok((latest_ledger, checkpoint_age))) => {
+            let ingestion = ingestion_state(running_for, checkpoint_age);
+            let status = if ingestion == "running" {
+                "ok"
+            } else {
+                "degraded"
+            };
+            return (
+                StatusCode::OK,
+                Json(HealthResponse {
+                    status: status.to_string(),
+                    database: "connected".to_string(),
+                    ingestion: ingestion.to_string(),
+                    latest_ledger: latest_ledger.and_then(|ledger| u64::try_from(ledger).ok()),
+                }),
+            );
+        }
+        Ok(Err(error)) => error,
+        Err(_) => anyhow::anyhow!("no answer within {HEALTH_DB_TIMEOUT:?}"),
+    };
+
+    tracing::error!("health check: database unavailable: {error:#}");
+    // The listener cannot store anything without the database.
+    let ingestion = running_for.map_or("stopped", |_| "stalled");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(HealthResponse {
+            status: "unavailable".to_string(),
+            database: "unavailable".to_string(),
+            ingestion: ingestion.to_string(),
+            latest_ledger: None,
+        }),
+    )
+}
+
+/// `stopped` when the listener is not running in this process, `stalled` when
+/// it has not saved a checkpoint for [`STALLED_AFTER`], otherwise `running`. A
+/// listener that just started gets the same time to save its first checkpoint.
+fn ingestion_state(
+    running_for: Option<Duration>,
+    checkpoint_age: Option<Duration>,
+) -> &'static str {
+    match running_for {
+        None => "stopped",
+        Some(uptime) if uptime.min(checkpoint_age.unwrap_or(uptime)) <= STALLED_AFTER => "running",
+        Some(_) => "stalled",
+    }
 }
 
 async fn events_by_contract(
@@ -310,7 +383,7 @@ mod tests {
     use super::*;
     use axum::{
         body::{self, Body},
-        http::{Request, StatusCode},
+        http::Request,
     };
     use chrono::{TimeZone, Utc};
     use serde_json::Value;
@@ -319,14 +392,36 @@ mod tests {
     /// `FakeStore` panics when asked for this contract's events.
     const PANICKING_CONTRACT: &str = "contract-panics";
 
+    /// How `FakeStore` answers the health check.
+    #[derive(Clone, Copy)]
+    enum Database {
+        Up,
+        Down,
+        Hanging,
+    }
+
     #[derive(Clone)]
     struct FakeStore {
+        database: Database,
+        checkpoint_age: Option<Duration>,
         latest_ledger: Option<i64>,
         events: Arc<Vec<ContractEvent>>,
     }
 
     #[async_trait]
     impl EventStore for FakeStore {
+        async fn ping(&self) -> Result<()> {
+            match self.database {
+                Database::Up => Ok(()),
+                Database::Down => Err(anyhow::anyhow!("connection refused")),
+                Database::Hanging => std::future::pending().await,
+            }
+        }
+
+        async fn checkpoint_age(&self) -> Result<Option<Duration>> {
+            Ok(self.checkpoint_age)
+        }
+
         async fn latest_ledger(&self) -> Result<Option<i64>> {
             Ok(self.latest_ledger)
         }
@@ -396,9 +491,12 @@ mod tests {
     fn test_router_with_cors(events: Vec<ContractEvent>, cors_origins: &[HeaderValue]) -> Router {
         create_router_with_store(
             Arc::new(FakeStore {
+                database: Database::Up,
+                checkpoint_age: None,
                 latest_ledger: Some(1_001),
                 events: Arc::new(events),
             }),
+            ListenerStatus::default(),
             cors_origins,
         )
     }
@@ -425,7 +523,8 @@ mod tests {
 
     #[tokio::test]
     async fn health_returns_status_and_correlation_id() {
-        let response = test_router(vec![])
+        let (router, _running) = health_router(Database::Up, Some(Duration::from_secs(5)));
+        let response = router
             .oneshot(
                 Request::builder()
                     .uri("/health")
@@ -450,7 +549,89 @@ mod tests {
         let body = json_body(response).await;
         assert_eq!(body["status"], "ok");
         assert_eq!(body["database"], "connected");
+        assert_eq!(body["ingestion"], "running");
         assert_eq!(body["latest_ledger"], 1_001);
+    }
+
+    /// A router whose listener runs until the returned guard is dropped.
+    fn health_router(
+        database: Database,
+        checkpoint_age: Option<Duration>,
+    ) -> (Router, crate::ingest::listener::RunningGuard) {
+        let listener = ListenerStatus::default();
+        let running = listener.mark_running();
+        let store = FakeStore {
+            database,
+            checkpoint_age,
+            latest_ledger: Some(1_001),
+            events: Arc::default(),
+        };
+        let router = create_router_with_store(Arc::new(store), listener, &[]);
+        (router, running)
+    }
+
+    async fn get_health(router: &Router) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        (response.status(), json_body(response).await)
+    }
+
+    // Paused time skips the timeout instead of waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn health_returns_503_when_the_database_is_down_or_does_not_answer() {
+        for database in [Database::Down, Database::Hanging] {
+            let (router, _running) = health_router(database, Some(Duration::ZERO));
+            let (status, body) = get_health(&router).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "status": "unavailable",
+                    "database": "unavailable",
+                    "ingestion": "stalled",
+                    "latest_ledger": null,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn health_reports_stopped_ingestion_once_the_listener_ends() {
+        let (router, running) = health_router(Database::Up, Some(Duration::from_secs(5)));
+        drop(running);
+
+        let (status, body) = get_health(&router).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["database"], "connected");
+        assert_eq!(body["ingestion"], "stopped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_reports_stalled_ingestion() {
+        let (router, _running) = health_router(Database::Up, Some(STALLED_AFTER * 2));
+        tokio::time::advance(STALLED_AFTER * 2).await;
+
+        let (status, body) = get_health(&router).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["database"], "connected");
+        assert_eq!(body["ingestion"], "stalled");
+    }
+
+    #[test]
+    fn ingestion_state_follows_the_last_checkpoint() {
+        let (recent, old) = (Duration::from_secs(5), STALLED_AFTER * 2);
+        assert_eq!(ingestion_state(None, Some(recent)), "stopped");
+        assert_eq!(ingestion_state(Some(old), Some(recent)), "running");
+        assert_eq!(ingestion_state(Some(old), Some(old)), "stalled");
+        assert_eq!(ingestion_state(Some(old), None), "stalled");
+        // Just started: an old or missing checkpoint is not a stall yet.
+        assert_eq!(ingestion_state(Some(recent), Some(old)), "running");
+        assert_eq!(ingestion_state(Some(recent), None), "running");
     }
 
     #[tokio::test]
