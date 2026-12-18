@@ -6,6 +6,11 @@ mod ingest;
 mod storage;
 mod types;
 
+// With `panic = "abort"`, a panic in one request handler would kill the whole
+// process instead of becoming a 500 (see `[profile.release]` in Cargo.toml).
+#[cfg(not(panic = "unwind"))]
+compile_error!("soroban-sql-sync must be built with panic = \"unwind\"");
+
 use anyhow::Result;
 use tokio::net::TcpListener;
 use tokio::sync::watch;

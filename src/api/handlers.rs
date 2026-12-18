@@ -10,19 +10,21 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderName, HeaderValue, Request},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::{
+    any::Any,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+use tower_http::catch_panic::CatchPanicLayer;
 use tracing::Instrument;
 
 static CORRELATION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -88,6 +90,9 @@ pub fn create_router_with_store(store: Arc<dyn EventStore>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/events/{contract_id}", get(events_by_contract))
+        // Inside the correlation-id layer, so a 500 from a panic is logged and
+        // carries the header like any other response.
+        .layer(CatchPanicLayer::custom(panic_response))
         .layer(middleware::from_fn(correlation_id_middleware))
         .with_state(ApiState::new(store))
 }
@@ -215,6 +220,17 @@ impl EventQuery {
     }
 }
 
+/// Turns a panic in a handler into the usual JSON 500. The message is logged,
+/// not sent to the client.
+fn panic_response(panic: Box<dyn Any + Send + 'static>) -> Response {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic");
+    ApiError::Internal(anyhow::anyhow!("request handler panicked: {message}")).into_response()
+}
+
 async fn correlation_id_middleware(mut request: Request<Body>, next: Next) -> Response {
     let header_name = correlation_header();
     let correlation_id = request
@@ -277,6 +293,9 @@ mod tests {
     use serde_json::Value;
     use tower::ServiceExt;
 
+    /// `FakeStore` panics when asked for this contract's events.
+    const PANICKING_CONTRACT: &str = "contract-panics";
+
     #[derive(Clone)]
     struct FakeStore {
         latest_ledger: Option<i64>,
@@ -307,6 +326,7 @@ mod tests {
             contract_id: &str,
             filters: &EventFilters,
         ) -> Result<i64> {
+            assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
             Ok(self.filtered_events(contract_id, filters).len() as i64)
         }
     }
@@ -429,6 +449,30 @@ mod tests {
         assert_eq!(body["page"], 3);
         assert_eq!(body["page_size"], 500);
         assert_eq!(body["events"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_returns_500_and_the_server_keeps_running() {
+        let router = test_router(vec![]);
+        let get = |uri: String| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let response = get(format!("/events/{PANICKING_CONTRACT}")).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response.headers().contains_key("x-correlation-id"));
+        let body = json_body(response).await;
+        assert_eq!(body["code"], "internal_error");
+        assert_eq!(body["error"], "An internal server error occurred");
+
+        let response = get("/events/contract-a".to_string()).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
