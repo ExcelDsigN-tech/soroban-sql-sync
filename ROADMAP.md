@@ -36,7 +36,7 @@ Goal: make indexed data easy to read.
 - [ ] `/health` reports real database and ingestion status ([#23](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/23))
 - [ ] Configurable CORS for browser clients ([#36](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/36))
 - [ ] Web dashboard showing sync status and recent events ([#37](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/37))
-  - [ ] App setup with a health widget ([#72](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/72))
+  - [x] App setup with a health widget ([#72](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/72))
   - [ ] Events table with contract picker and paging ([#73](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/73))
   - [ ] Auto-refresh and mobile layout ([#74](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/74))
   - [ ] Build the dashboard in CI ([#75](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/75))

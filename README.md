@@ -182,6 +182,7 @@ src/
   ingest/        RPC listener and XDR decoder
   storage/       database models and queries
   api/           REST API
+dashboard/       web dashboard (Vite, React, TypeScript, Tailwind); see dashboard/README.md
 contracts/
   event-emitter/ sample Soroban contract that emits the canonical events
                  (its own workspace crate; see docs/event-schema.md to build it)
