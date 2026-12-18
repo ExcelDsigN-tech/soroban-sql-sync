@@ -44,7 +44,7 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 | `src/storage/repository.rs` | `EventRepository`: `store_events` for ingestion, and the read queries the API uses, with filters built by `QueryBuilder` |
 | `src/api/handlers.rs` | Router, `/health`, `/events/{contract_id}`, query validation, correlation-id middleware |
 | `src/api/errors.rs` | `ApiError` and its JSON error body |
-| `src/contracts/` | Sample Soroban contract that emits the documented events. Compiled into the binary for its tests only; moving out in #16 |
+| `contracts/event-emitter/` | Sample Soroban contract that emits the documented events. Its own `cdylib` crate in the Cargo workspace, so the indexer does not compile it. Build and deploy steps are in [docs/event-schema.md](./docs/event-schema.md#fixture-contract) |
 | `migrations/` | sqlx migrations, applied at startup. Never edit a merged migration; add a new one |
 | `scripts/ci-local.sh` | Runs the same checks as CI |
 

@@ -182,7 +182,9 @@ src/
   ingest/        RPC listener and XDR decoder
   storage/       database models and queries
   api/           REST API
-  contracts/     sample Soroban contract that emits the canonical events
+contracts/
+  event-emitter/ sample Soroban contract that emits the canonical events
+                 (its own workspace crate; see docs/event-schema.md to build it)
 migrations/      SQL migrations
 docs/            event schema spec (event-schema.md)
 fixtures/        sample event fixtures

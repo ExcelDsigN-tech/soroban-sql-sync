@@ -37,8 +37,9 @@ tower = { version = "0.5", features = ["util"] }
 members = [".", "contracts/event-emitter"]
 resolver = "2"
 
-# Applies to every workspace member: the settings Soroban contracts need
-# (small, panic=abort, overflow checks) also suit the indexer release build.
+# Cargo reads profiles only from the workspace root, so this applies to every
+# member. These are the settings Soroban contracts need (small, panic=abort,
+# overflow checks); a separate profile for the indexer is tracked in #35.
 [profile.release]
 opt-level = "z"
 overflow-checks = true

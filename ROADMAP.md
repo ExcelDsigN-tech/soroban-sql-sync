@@ -57,9 +57,9 @@ Goal: make indexed data easy to read.
 - [ ] Tests for the config error paths ([#43](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/43))
 - [ ] Server-appropriate release build profile ([#35](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/35))
 - [ ] Load testing with many contracts
-- [ ] Sample contract in its own crate ([#16](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/16))
-  - [ ] Move the event emitter into its own workspace crate ([#67](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/67))
-  - [ ] Run CI across the whole workspace ([#68](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/68))
-  - [ ] Update docs for the emitter crate paths ([#69](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/69))
+- [x] Sample contract in its own crate ([#16](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/16))
+  - [x] Move the event emitter into its own workspace crate ([#67](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/67))
+  - [x] Run CI across the whole workspace ([#68](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/68))
+  - [x] Update docs for the emitter crate paths ([#69](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/69))
 
 Items without an issue link do not have an issue yet. They will be opened as the earlier phases land.
