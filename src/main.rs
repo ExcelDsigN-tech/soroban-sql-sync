@@ -17,18 +17,27 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info};
 
+/// Installs the log subscriber. `RUST_LOG` sets the filter (for example
+/// `RUST_LOG=debug` or `RUST_LOG=warn,soroban_sql_sync=debug`); when it is
+/// unset or invalid, the level defaults to `info`.
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Load .env if present; real environment variables take precedence.
     dotenvy::dotenv().ok();
 
     if std::env::args().nth(1).as_deref() == Some("backfill") {
-        tracing_subscriber::fmt::init();
+        init_tracing();
         return ingest::backfill::run(&std::env::args().skip(2).collect::<Vec<_>>()).await;
     }
 
     // Initialize tracing
-    tracing_subscriber::fmt::init();
+    init_tracing();
 
     info!("Soroban SQL Sync starting");
 

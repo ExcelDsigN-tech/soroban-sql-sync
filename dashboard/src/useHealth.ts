@@ -7,19 +7,21 @@ export type HealthState =
   | { kind: 'ready'; health: Health; checkedAt: Date };
 
 /**
- * Loads `GET /health` on mount and whenever `refresh` is called. A request
- * still in flight is cancelled when a new one starts or the component
- * unmounts, so a slow response never overwrites a newer one.
+ * Loads `GET /health` on mount, whenever `refresh` is called, and every
+ * `intervalMs` when one is given. A background tick keeps the current data on
+ * screen instead of flashing the loading state. A request still in flight is
+ * cancelled when a new one starts or the component unmounts, so a slow
+ * response never overwrites a newer one.
  */
-export function useHealth(): { state: HealthState; refresh: () => void } {
+export function useHealth(intervalMs?: number): { state: HealthState; refresh: () => void } {
   const [state, setState] = useState<HealthState>({ kind: 'loading' });
   const inFlight = useRef<AbortController | null>(null);
 
-  const refresh = useCallback(() => {
+  const load = useCallback((showLoading: boolean) => {
     inFlight.current?.abort();
     const controller = new AbortController();
     inFlight.current = controller;
-    setState({ kind: 'loading' });
+    if (showLoading) setState({ kind: 'loading' });
 
     fetchHealth(controller.signal).then(
       (health) => {
@@ -35,10 +37,18 @@ export function useHealth(): { state: HealthState; refresh: () => void } {
     );
   }, []);
 
+  const refresh = useCallback(() => load(true), [load]);
+
   useEffect(() => {
-    refresh();
+    load(true);
     return () => inFlight.current?.abort();
-  }, [refresh]);
+  }, [load]);
+
+  useEffect(() => {
+    if (intervalMs === undefined) return;
+    const id = setInterval(() => load(false), intervalMs);
+    return () => clearInterval(id);
+  }, [intervalMs, load]);
 
   return { state, refresh };
 }
