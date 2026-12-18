@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderName, HeaderValue, Request},
+    http::{HeaderName, HeaderValue, Method, Request},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -24,7 +24,10 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::{
+    catch_panic::CatchPanicLayer,
+    cors::{AllowOrigin, CorsLayer},
+};
 use tracing::Instrument;
 
 static CORRELATION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -82,19 +85,39 @@ impl ApiState {
     }
 }
 
-pub fn create_router(pool: PgPool) -> Router {
-    create_router_with_store(Arc::new(EventRepository::new(pool)))
+pub fn create_router(pool: PgPool, cors_origins: &[HeaderValue]) -> Router {
+    create_router_with_store(Arc::new(EventRepository::new(pool)), cors_origins)
 }
 
-pub fn create_router_with_store(store: Arc<dyn EventStore>) -> Router {
-    Router::new()
+pub fn create_router_with_store(
+    store: Arc<dyn EventStore>,
+    cors_origins: &[HeaderValue],
+) -> Router {
+    let router = Router::new()
         .route("/health", get(health))
         .route("/events/{contract_id}", get(events_by_contract))
         // Inside the correlation-id layer, so a 500 from a panic is logged and
         // carries the header like any other response.
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(middleware::from_fn(correlation_id_middleware))
-        .with_state(ApiState::new(store))
+        .with_state(ApiState::new(store));
+
+    // Outermost, so error responses are readable by the browser client too.
+    if cors_origins.is_empty() {
+        router
+    } else {
+        router.layer(cors_layer(cors_origins))
+    }
+}
+
+/// Lets browser clients on `origins` read the API. The API is read-only, so
+/// only GET is allowed. Clients may send and read the correlation id.
+fn cors_layer(origins: &[HeaderValue]) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins.iter().cloned()))
+        .allow_methods([Method::GET])
+        .allow_headers([correlation_header()])
+        .expose_headers([correlation_header()])
 }
 
 #[derive(Debug, Deserialize)]
@@ -367,10 +390,17 @@ mod tests {
     }
 
     fn test_router(events: Vec<ContractEvent>) -> Router {
-        create_router_with_store(Arc::new(FakeStore {
-            latest_ledger: Some(1_001),
-            events: Arc::new(events),
-        }))
+        test_router_with_cors(events, &[])
+    }
+
+    fn test_router_with_cors(events: Vec<ContractEvent>, cors_origins: &[HeaderValue]) -> Router {
+        create_router_with_store(
+            Arc::new(FakeStore {
+                latest_ledger: Some(1_001),
+                events: Arc::new(events),
+            }),
+            cors_origins,
+        )
     }
 
     fn event(id: i64, contract_id: &str, ledger_seq: i64, event_type: &str) -> ContractEvent {
@@ -473,6 +503,58 @@ mod tests {
 
         let response = get("/events/contract-a".to_string()).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    const DASHBOARD: &str = "https://dashboard.example.com";
+
+    async fn request_from_origin(router: Router, method: Method, origin: &str) -> Response {
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri("/events/contract-a")
+            .header("origin", origin);
+        if method == Method::OPTIONS {
+            request = request
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "x-correlation-id");
+        }
+        router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cors_headers_are_sent_to_allowed_origins_only() {
+        let router = test_router_with_cors(vec![], &[HeaderValue::from_static(DASHBOARD)]);
+
+        for method in [Method::GET, Method::OPTIONS] {
+            let response = request_from_origin(router.clone(), method.clone(), DASHBOARD).await;
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            let headers = response.headers();
+            assert_eq!(headers["access-control-allow-origin"], DASHBOARD);
+            if method == Method::OPTIONS {
+                assert_eq!(headers["access-control-allow-methods"], "GET");
+                assert_eq!(headers["access-control-allow-headers"], "x-correlation-id");
+            }
+
+            let response =
+                request_from_origin(router.clone(), method.clone(), "https://evil.example").await;
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_cors_headers_are_sent_by_default() {
+        let response = request_from_origin(test_router(vec![]), Method::GET, DASHBOARD).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response
+            .headers()
+            .contains_key("access-control-allow-origin"));
     }
 
     #[tokio::test]

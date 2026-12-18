@@ -29,20 +29,20 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 | XDR decoder | Called on every batch; newer address types fail to decode | #32 |
 | Writing events to PostgreSQL | Done, idempotent on the RPC event id | |
 | Checkpointing | Done, in its own `sync_state` table | |
-| REST API | Done; `/health` reports fixed values | #23 |
+| REST API | Done | |
 
 ## Modules
 
 | Path | What it does |
 |---|---|
 | `src/main.rs` | Loads `.env`, reads config, opens a connection pool (10 connections), runs migrations, then runs the listener and the API until SIGINT or SIGTERM. Exits non-zero if either fails |
-| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`. The `Debug` output redacts the database URL |
+| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`, `GALEXIE_DIR`, `CORS_ALLOWED_ORIGINS`. The `Debug` output redacts the database URL |
 | `src/types.rs` | Types shared between modules: `RawEvent`, `DecodedEvent`, and the API response shapes |
 | `src/ingest/listener.rs` | `EventListener`: polls `getEvents`, filters to the configured contracts, saves a checkpoint, retries with exponential backoff |
 | `src/ingest/decoder.rs` | `XdrDecoder`: turns a `RawEvent`'s base64 XDR into JSON. `scval_to_json` maps each `ScVal` type |
 | `src/storage/models.rs` | Row structs for the three tables |
 | `src/storage/repository.rs` | `EventRepository`: `store_events` for ingestion, and the read queries the API uses, with filters built by `QueryBuilder` |
-| `src/api/handlers.rs` | Router, `/health`, `/events/{contract_id}`, query validation, correlation-id middleware |
+| `src/api/handlers.rs` | Router, `/health`, `/events/{contract_id}`, query validation, CORS, panic and correlation-id middleware |
 | `src/api/errors.rs` | `ApiError` and its JSON error body |
 | `contracts/event-emitter/` | Sample Soroban contract that emits the documented events. Its own `cdylib` crate in the Cargo workspace, so the indexer does not compile it. Build and deploy steps are in [docs/event-schema.md](./docs/event-schema.md#fixture-contract) |
 | `migrations/` | sqlx migrations, applied at startup. Never edit a merged migration; add a new one |
@@ -103,7 +103,7 @@ All of these have open issues; the ones marked P0 block a working pipeline.
 Several issues build on each other. Each one's first line says what it depends on.
 
 - **Decoder:** #70 and #71 (under #32), then #17 and #19.
-- **Dashboard (#37):** needs #36. #72 first, then #73 and #75, then #74.
+- **Dashboard (#37):** #72 first, then #73 and #75, then #74.
 - **Backfill (#40):** #76, #77, #78 and #79, in that order.
-- **API and docs:** #23; #36, #39, #45 and #46 are independent.
+- **API and docs:** #39, #45 and #46 are independent.
 - **First contribution:** issues labelled `good first issue` need no knowledge of the ingestion code.

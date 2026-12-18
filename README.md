@@ -102,10 +102,11 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 | `SOROBAN_RPC_URL` | Yes | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
 | `CONTRACT_IDS` | Yes | — | Comma-separated contract IDs; whitespace is trimmed and empty entries are dropped | `CA123456789ABCDEF,CA987654321FEDCBA` |
 | `API_ADDR` | No | `127.0.0.1:3000` | Socket address, `host:port` | `0.0.0.0:3000` |
+| `CORS_ALLOWED_ORIGINS` | No | empty (no CORS headers) | Comma-separated browser origins, each `scheme://host[:port]` without a path, trailing slash or wildcard | `http://localhost:5173,https://dashboard.example.com` |
 | `GALEXIE_DIR` | No | — | Root of a SEP-54 Galexie store (`.xdr.zst` files) | `/data/ledger-meta-store/data` |
 | `RUST_LOG` | No | — | `tracing` filter level | `info` |
 
-A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. `API_ADDR` must parse as a socket address, or start-up fails.
+A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
 
 `RUST_LOG` is listed for completeness: it is present in `.env.example`, but it has no effect until [#34](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/34) is fixed.
 
@@ -196,6 +197,10 @@ Error responses use a consistent JSON shape:
 ```
 
 Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs.
+
+### Calling the API from a browser
+
+A browser app on another origin can only read the API if that origin is listed in `CORS_ALLOWED_ORIGINS`. Listed origins may send `GET` requests and read the `x-correlation-id` response header; other origins get no CORS headers. The list is empty by default. Clients that are not browsers are not affected.
 
 ## Project layout
 

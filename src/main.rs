@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
         let _ = shutdown_tx.send(true);
     });
 
-    let app = api::create_router(db_pool.clone());
+    let app = api::create_router(db_pool.clone(), &config.cors_allowed_origins);
     let tcp = TcpListener::bind(config.api_addr).await?;
     info!("REST API listening on http://{}", config.api_addr);
     let api = async {

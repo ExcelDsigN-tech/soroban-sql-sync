@@ -826,6 +826,7 @@ mod tests {
             contract_ids: vec!["CCONTRACT1".to_string(), "CCONTRACT2".to_string()],
             api_addr: "127.0.0.1:3000".parse().unwrap(),
             galexie_dir: None,
+            cors_allowed_origins: vec![],
         }
     }
 
