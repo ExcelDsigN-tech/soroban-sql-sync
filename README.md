@@ -61,6 +61,33 @@ so repeating a range is safe: existing event IDs are ignored. It never writes
 - [sqlx](https://github.com/transact-rs/sqlx) for PostgreSQL access and migrations
 - [axum](https://github.com/tokio-rs/axum) for the REST API
 
+## Docker quickstart
+
+With Docker and Docker Compose, you need neither Rust nor PostgreSQL:
+
+```bash
+git clone https://github.com/ExcelDsigN-tech/soroban-sql-sync.git
+cd soroban-sql-sync
+
+cp .env.example .env
+# Edit .env: set CONTRACT_IDS to your contracts
+
+docker compose up --build
+curl http://127.0.0.1:3000/health
+```
+
+This starts PostgreSQL 17 and the indexer, which applies the migrations. The first build compiles every dependency and takes several minutes.
+
+The app reads `.env`, except for `DATABASE_URL` and `API_ADDR`, which Compose sets itself. Compose also reads these optional settings from `.env`:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `API_PORT` | `3000` | Port on your machine for the REST API |
+| `POSTGRES_PORT` | `5432` | Port on your machine for PostgreSQL; change it if 5432 is taken |
+| `POSTGRES_PASSWORD` | `password` | Database password. Use only letters and digits, because it becomes part of a URL. It is applied when the database volume is first created |
+
+Both ports are only reachable from your machine. `docker compose down` stops everything and keeps the data; `docker compose down --volumes` also deletes the database.
+
 ## Getting started
 
 ### Prerequisites
@@ -226,6 +253,8 @@ contracts/
   event-emitter/ sample Soroban contract that emits the canonical events
                  (its own workspace crate; see docs/event-schema.md to build it)
 migrations/      SQL migrations
+Dockerfile, docker-compose.yml
+                 container image and local setup with PostgreSQL
 docs/            event schema spec (event-schema.md)
 fixtures/        sample event fixtures
 scripts/         ci-local.sh, runs the CI checks locally

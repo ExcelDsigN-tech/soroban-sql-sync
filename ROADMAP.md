@@ -51,7 +51,7 @@ Goal: make indexed data easy to read.
   - [ ] Backfill command over a ledger range ([#78](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/78))
   - [ ] Document backfill setup ([#79](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/79))
 - [ ] Prometheus metrics endpoint ([#39](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/39))
-- [ ] Dockerfile and Docker Compose setup for local development ([#38](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/38))
+- [x] Dockerfile and Docker Compose setup for local development ([#38](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/38))
 - [ ] `RUST_LOG` controls log verbosity ([#34](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/34))
 - [x] Configuration reference table in the README ([#44](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/44))
 - [ ] Tests for the config error paths ([#43](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/43))

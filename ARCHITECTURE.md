@@ -46,6 +46,7 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 | `src/api/errors.rs` | `ApiError` and its JSON error body |
 | `contracts/event-emitter/` | Sample Soroban contract that emits the documented events. Its own `cdylib` crate in the Cargo workspace, so the indexer does not compile it. Build and deploy steps are in [docs/event-schema.md](./docs/event-schema.md#fixture-contract) |
 | `migrations/` | sqlx migrations, applied at startup. Never edit a merged migration; add a new one |
+| `Dockerfile`, `docker-compose.yml` | Multi-stage image that runs as a non-root user, and a local setup with PostgreSQL 17 |
 | `scripts/ci-local.sh` | Runs the same checks as CI |
 
 ## Ingestion path

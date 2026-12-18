@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Dockerfile` and `docker-compose.yml` to run the indexer and PostgreSQL 17 locally; CI builds the image and checks that the containers become healthy (#38).
 - `CORS_ALLOWED_ORIGINS` lets browser apps on the listed origins call the REST API (#36).
 - Web dashboard app in `dashboard/` with an indexer health widget (#72).
 - CI builds the sample contract with `stellar contract build`, and runs check, clippy and test across the whole workspace (#68).
