@@ -91,6 +91,18 @@ Backfill uses the same `EventRepository::store_events` path as live ingestion,
 so repeating a range is safe: existing event IDs are ignored. It never writes
 `sync_state`, allowing the live listener to continue from its own checkpoint.
 
+Backfill streams the range: it decodes one Galexie file, stores its events and
+moves on, so memory use stays the same however long the range is. Each file is
+logged as it completes (`backfilled file`, with `next_ledger`). Ledgers the
+store does not have are logged as ranges. If a run stops part way, the error
+names the ledger to resume at, for example `resume with --from 500064 --to
+500100`. Rerun with that range. Since stored event IDs are ignored, an overlap
+does no harm.
+
+Backfilled events get the same IDs `getEvents` gives them. This covers
+protocol 23 fee and refund events (`BeforeAllTxs`, `AfterTx` and `AfterAllTxs`)
+and events from pre-protocol-23 `TransactionMeta` V3 ledgers.
+
 ## Stack
 
 - Rust with the [Tokio](https://tokio.rs) async runtime

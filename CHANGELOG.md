@@ -13,12 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CORS_ALLOWED_ORIGINS` lets browser apps on the listed origins call the REST API (#36).
 - Web dashboard app in `dashboard/` with an indexer health widget (#72).
 - CI builds the sample contract with `stellar contract build`, and runs check, clippy and test across the whole workspace (#68).
+- Dashboard events table: pick a contract (suggestions from `VITE_CONTRACT_IDS`), page through its events and choose the page size, with loading, empty and error states (#109).
+- Backfill extracts protocol 23 transaction-level events (fee and refund events staged `BeforeAllTxs`, `AfterTx` and `AfterAllTxs`) with stellar-rpc's stage cursors, so their ids match `getEvents` (#143).
+- Tests for backfill extraction from `TransactionMeta` V3 (#142), and a committed testnet ledger fixture whose extracted events must equal the RPC `getEvents` response (#141).
 
 ### Changed
 
 - The release profile is tuned for a server (`opt-level = 3`, unwinding panics), and a panic in a request handler returns a 500 instead of stopping the process (#35).
 - The sample event emitter is its own workspace crate, `contracts/event-emitter`, and the indexer no longer depends on `soroban-sdk` (#67, #69).
 - Update serde, chrono and the GitHub Actions dependency group (#82, #84, #85).
+- Backfill streams the range one Galexie file at a time, logs progress per file, and on failure names the `--from` ledger to resume at, so memory use no longer grows with the range (#144).
 
 ### Fixed
 
@@ -27,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The first `startLedger` is clamped to the RPC's ledger range. An empty poll no longer fails the next one, and a checkpoint older than the retention window resumes from the oldest ledger with a warning (#66).
 - Docs that no longer matched the code: the CONTRIBUTING commit format and the `RUST_LOG` note in `.env.example` (#83).
 - Link the split sub-issues from ROADMAP and ARCHITECTURE (#80).
+- The Galexie reader handles Galexie's default one-ledger-per-file names (`FFF85EDF--500000.xdr.zst`) and logs `.zst` files whose names are not SEP-54 ledger files instead of skipping them silently (#107).
 
 ## [0.1.0] - 2026-12-15
 
