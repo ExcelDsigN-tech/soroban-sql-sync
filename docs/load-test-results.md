@@ -14,6 +14,7 @@ export DATABASE_URL="postgres://postgres:password@localhost:5432/soroban_sql_syn
 export API_URL="http://127.0.0.1:3000"
 
 # 3. Run the script. Optional tunables:
+#    CONTRACT_COUNTS="10 100 1000" contract-count tiers (default)
 #    EVENTS_PER_CONTRACT=100  number of events seeded per contract (default 100)
 #    SAMPLE_REQUESTS=50       number of GET /events calls per tier (default 50)
 ./scripts/load-test.sh

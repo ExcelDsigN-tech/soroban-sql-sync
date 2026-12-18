@@ -343,7 +343,7 @@ mod tests {
         let repo = EventRepository::new(pool.clone());
         for i in 0..count {
             let ledger = start_ledger + i;
-            let event_id = format!("{:019}-{:010}", ledger, 0);
+            let event_id = format!("{:019}-{:010}-{}", ledger, 0, contract_id);
             let payload = if i % 2 == 0 {
                 &transfer_payload
             } else {
@@ -425,7 +425,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events.len(), 10);
-        assert!(events.iter().all(|e| e.ledger_seq >= 305 && e.ledger_seq <= 314));
+        assert!(events
+            .iter()
+            .all(|e| e.ledger_seq >= 305 && e.ledger_seq <= 314));
+
+        let combined_filters = EventFilters {
+            from_ledger: Some(305),
+            to_ledger: Some(314),
+            event_type: Some("transfer".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        let combined = repo
+            .get_events_by_contract_filtered("CFILTER3", &combined_filters)
+            .await
+            .unwrap();
+        assert_eq!(combined.len(), 5);
+        assert!(combined.iter().all(|e| {
+            e.ledger_seq >= 305
+                && e.ledger_seq <= 314
+                && e.event_type.as_deref() == Some("transfer")
+        }));
+        assert_eq!(
+            repo.count_events_by_contract_filtered("CFILTER3", &combined_filters)
+                .await
+                .unwrap(),
+            5
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -581,6 +607,24 @@ mod tests {
             .unwrap();
         assert_eq!(count_type, events_type.len() as i64);
         assert_eq!(count_type, 5);
+
+        // Ledger range: 4 events in ledgers 805 to 808, matching the getter.
+        let filters_ledger = EventFilters {
+            from_ledger: Some(805),
+            to_ledger: Some(808),
+            limit: 100,
+            ..Default::default()
+        };
+        let count_ledger = repo
+            .count_events_by_contract_filtered("CCOUNT1", &filters_ledger)
+            .await
+            .unwrap();
+        let events_ledger = repo
+            .get_events_by_contract_filtered("CCOUNT1", &filters_ledger)
+            .await
+            .unwrap();
+        assert_eq!(count_ledger, events_ledger.len() as i64);
+        assert_eq!(count_ledger, 4);
     }
 
     #[sqlx::test(migrations = "./migrations")]
