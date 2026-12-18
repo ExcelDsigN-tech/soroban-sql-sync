@@ -197,7 +197,10 @@ pub async fn run(args: &[String]) -> Result<()> {
 
     let found: BTreeSet<u32> = ledgers.iter().map(|(ledger, _)| *ledger).collect();
     for ledger in (from..=to).filter(|ledger| !found.contains(ledger)) {
-        tracing::warn!(ledger, "no ledger metadata in the Galexie store for this ledger");
+        tracing::warn!(
+            ledger,
+            "no ledger metadata in the Galexie store for this ledger"
+        );
     }
 
     for (ledger, meta) in ledgers {
