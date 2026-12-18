@@ -159,7 +159,7 @@ jobs:
           key: ${{ runner.os }}-cargo-contract-${{ hashFiles('**/Cargo.lock') }}
       # The action's tag is the CLI version it installs.
       - name: Install stellar-cli
-        uses: stellar/stellar-cli@60f7458e7ecffddf2f2d91dc6d0d2db4fab03ecc # v26.0.0
+        uses: stellar/stellar-cli@f2a7b74175c34585f3b30a1abf42a2d41cbcc390 # v30.0.1
         # The action reads the CLI version from the ref; pinned to a SHA it needs it spelled out.
         with:
           version: v26.0.0
