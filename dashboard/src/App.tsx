@@ -1,3 +1,4 @@
+import { EventsTable } from './components/EventsTable';
 import { HealthWidget } from './components/HealthWidget';
 import { apiBaseUrl } from './api';
 import { useHealth } from './useHealth';
@@ -16,6 +17,9 @@ export function App() {
       <main className="grid gap-6 md:grid-cols-3">
         <div className="md:col-span-1">
           <HealthWidget state={state} onRefresh={refresh} />
+        </div>
+        <div className="md:col-span-2">
+          <EventsTable />
         </div>
       </main>
     </div>

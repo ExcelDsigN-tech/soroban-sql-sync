@@ -36,6 +36,7 @@ Copy `.env.example` to `.env` to keep settings between runs.
 | Variable | Used by | Default | Description |
 |---|---|---|---|
 | `VITE_API_URL` | the app, at build time | `/api` | Base URL of the indexer REST API, e.g. `https://indexer.example.com`. Baked into the bundle by `npm run build`. |
+| `VITE_CONTRACT_IDS` | the app, at build time | empty | Contracts offered in the events picker, comma or space separated, e.g. the indexer's `CONTRACT_IDS`. The first one is shown on load. Any other contract id can still be typed in. |
 | `INDEXER_URL` | `npm run dev` only | `http://localhost:3000` | Where the dev server proxies `/api` to when `VITE_API_URL` is unset. |
 
 Setting `VITE_API_URL` makes the browser call the indexer directly from another
@@ -66,12 +67,27 @@ npm run typecheck
   message when it fails or the indexer cannot be reached.
 - A Refresh button.
 
+**Recent events**, from `GET /events/{contract_id}`:
+
+- A contract picker: type any contract id (`C…`, 56 characters) or pick one
+  of `VITE_CONTRACT_IDS`. A malformed id is rejected before any request.
+- A table of the contract's events: ledger, event type, transaction hash and
+  data. Every field is rendered as text, never as HTML, because event data
+  comes from on-chain contracts.
+- Previous/Next paging and a page size of 25, 50 or 100, sent to the API as
+  `page` and `page_size`.
+- Separate loading, empty ("No events indexed for this contract yet") and
+  error states; the error state shows the API's message and a Try again
+  button. A request that a newer one replaced is cancelled.
+
 ## Layout
 
 ```
 src/
   api.ts                     REST client; reads VITE_API_URL
   useHealth.ts               loads /health and cancels stale requests
+  useEvents.ts               loads one /events page and cancels stale requests
   components/HealthWidget.tsx
+  components/EventsTable.tsx contract picker, events table and paging (#109)
   App.tsx, main.tsx
 ```
