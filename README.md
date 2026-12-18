@@ -7,7 +7,7 @@ A small, self-hosted Soroban event indexer written in Rust.
 Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
 
 > **Status: early development.** The pipeline runs end to end: the listener reads events from the RPC, decodes them, stores them in PostgreSQL without duplicates, and the REST API serves them.
-> Known gaps: the listener can skip events in a busy ledger and needs cursor paging ([#20](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/20)), and events with newer address types are stored as `decode_error` until the XDR upgrade ([#32](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/32)). See [ROADMAP.md](./ROADMAP.md).
+> Known gap: events with newer address types are stored as `decode_error` until the XDR upgrade ([#32](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/32)). See [ROADMAP.md](./ROADMAP.md).
 
 ## Why
 
