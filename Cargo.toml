@@ -16,7 +16,7 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres",
 stellar-rpc-client = "30.0.0"
 stellar-xdr = { version = "30.0.0", features = ["base64"] }
 # Galexie ledger batches are zstd-compressed.
-zstd = "0.13"
+zstd = "0.14"
 
 # Utilities
 serde = { version = "1.0", features = ["derive"] }
