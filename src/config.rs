@@ -30,7 +30,7 @@ impl fmt::Debug for Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        Self::from_lookup(env::var_os)
+        Self::from_lookup(|key| env::var_os(key))
     }
 
     /// Builds the config from any source of variables, so tests need not touch the
@@ -168,7 +168,10 @@ mod tests {
                 ("CONTRACT_IDS", ids),
             ];
             let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
-            assert_eq!(err, "CONTRACT_IDS must contain at least one contract ID", "{ids:?}");
+            assert_eq!(
+                err, "CONTRACT_IDS must contain at least one contract ID",
+                "{ids:?}"
+            );
         }
     }
 
@@ -190,8 +193,7 @@ mod tests {
             pairs.push(("API_ADDR", bad));
             let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
             assert_eq!(
-                err,
-                "API_ADDR must be a valid socket address, e.g. 127.0.0.1:3000",
+                err, "API_ADDR must be a valid socket address, e.g. 127.0.0.1:3000",
                 "{bad:?}"
             );
         }

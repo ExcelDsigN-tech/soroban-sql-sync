@@ -175,7 +175,10 @@ struct EventListResponse {
 /// Prometheus text exposition of the listener, decoder and HTTP metrics.
 async fn metrics() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         METRICS.render(),
     )
 }
@@ -188,7 +191,12 @@ async fn http_metrics_middleware(request: Request<Body>, next: Next) -> Response
         .map_or_else(|| "unmatched".to_string(), |path| path.as_str().to_string());
     let started = Instant::now();
     let response = next.run(request).await;
-    METRICS.observe_request(&method, &route, response.status().as_u16(), started.elapsed());
+    METRICS.observe_request(
+        &method,
+        &route,
+        response.status().as_u16(),
+        started.elapsed(),
+    );
     response
 }
 
@@ -799,7 +807,11 @@ mod tests {
         for page_size in ["0", "501", "-1"] {
             let response =
                 get_events_status(test_router(vec![]), &format!("page_size={page_size}")).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "page_size={page_size}");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "page_size={page_size}"
+            );
             let body = json_body(response).await;
             assert_eq!(body["code"], "bad_request");
             assert_eq!(body["error"], "page_size must be between 1 and 500");
@@ -821,7 +833,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = json_body(response).await;
         assert_eq!(body["code"], "bad_request");
-        assert_eq!(body["error"], "from_ledger must be less than or equal to to_ledger");
+        assert_eq!(
+            body["error"],
+            "from_ledger must be less than or equal to to_ledger"
+        );
 
         // equal bounds are a valid single-ledger query
         let response = get_events_status(test_router(vec![]), "from_ledger=10&to_ledger=10").await;
@@ -838,7 +853,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = json_body(response).await;
         assert_eq!(body["code"], "bad_request");
-        assert_eq!(body["error"], "page and page_size produce an invalid offset");
+        assert_eq!(
+            body["error"],
+            "page and page_size produce an invalid offset"
+        );
     }
 
     // axum rejects an unparsable number before the handler runs, so this 400 is
@@ -854,13 +872,23 @@ mod tests {
         let router = test_router(vec![]);
         let health = router
             .clone()
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
 
         let response = router
-            .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -868,7 +896,9 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with("text/plain; version=0.0.4"));
-        let bytes = body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
 
         for name in [

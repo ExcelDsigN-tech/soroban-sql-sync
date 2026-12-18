@@ -792,7 +792,10 @@ mod tests {
         let mut state = ListenerState::default();
         listener.poll_once(&rpc, &mut state).await.unwrap();
         let text = METRICS.render();
-        assert!(text.contains("soroban_sync_latest_indexed_ledger "), "{text}");
+        assert!(
+            text.contains("soroban_sync_latest_indexed_ledger "),
+            "{text}"
+        );
         assert!(text.contains("soroban_sync_rpc_latest_ledger "), "{text}");
     }
 

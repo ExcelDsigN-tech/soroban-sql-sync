@@ -166,7 +166,9 @@ impl Metrics {
         );
 
         let http = self.http.lock().unwrap_or_else(|e| e.into_inner());
-        out.push_str("# HELP soroban_sync_http_requests_total HTTP requests by method, route and status.\n");
+        out.push_str(
+            "# HELP soroban_sync_http_requests_total HTTP requests by method, route and status.\n",
+        );
         out.push_str("# TYPE soroban_sync_http_requests_total counter\n");
         for ((method, route, status), count) in &http.requests {
             let _ = writeln!(
@@ -174,14 +176,23 @@ impl Metrics {
                 "soroban_sync_http_requests_total{{method=\"{method}\",route=\"{route}\",status=\"{status}\"}} {count}"
             );
         }
-        out.push_str("# HELP soroban_sync_http_request_duration_seconds HTTP request latency by route.\n");
+        out.push_str(
+            "# HELP soroban_sync_http_request_duration_seconds HTTP request latency by route.\n",
+        );
         out.push_str("# TYPE soroban_sync_http_request_duration_seconds histogram\n");
         for (route, histogram) in &http.latency {
             let name = "soroban_sync_http_request_duration_seconds";
             for (bound, count) in LATENCY_BUCKETS.iter().zip(histogram.buckets) {
-                let _ = writeln!(out, "{name}_bucket{{route=\"{route}\",le=\"{bound}\"}} {count}");
+                let _ = writeln!(
+                    out,
+                    "{name}_bucket{{route=\"{route}\",le=\"{bound}\"}} {count}"
+                );
             }
-            let _ = writeln!(out, "{name}_bucket{{route=\"{route}\",le=\"+Inf\"}} {}", histogram.count);
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{route=\"{route}\",le=\"+Inf\"}} {}",
+                histogram.count
+            );
             let _ = writeln!(out, "{name}_sum{{route=\"{route}\"}} {}", histogram.sum);
             let _ = writeln!(out, "{name}_count{{route=\"{route}\"}} {}", histogram.count);
         }
@@ -190,11 +201,17 @@ impl Metrics {
 }
 
 fn gauge(out: &mut String, name: &str, help: &str, value: u64) {
-    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
+    let _ = writeln!(
+        out,
+        "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}"
+    );
 }
 
 fn counter(out: &mut String, name: &str, help: &str, value: u64) {
-    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}");
+    let _ = writeln!(
+        out,
+        "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
+    );
 }
 
 #[cfg(test)]
@@ -234,7 +251,9 @@ mod tests {
 
         // the listener can briefly be ahead of a lagging RPC node
         m.set_indexed_ledger(1_005);
-        assert!(m.render().contains("soroban_sync_ingestion_lag_ledgers 0\n"));
+        assert!(m
+            .render()
+            .contains("soroban_sync_ingestion_lag_ledgers 0\n"));
     }
 
     #[test]
@@ -258,7 +277,10 @@ mod tests {
         assert!(text.contains("duration_seconds_bucket{route=\"/health\",le=\"+Inf\"} 2\n"));
         assert!(text.contains("duration_seconds_count{route=\"/health\"} 2\n"));
         // slower than every bucket: only +Inf counts it
-        assert!(text.contains("duration_seconds_bucket{route=\"/events/{contract_id}\",le=\"5\"} 0\n"));
-        assert!(text.contains("duration_seconds_bucket{route=\"/events/{contract_id}\",le=\"+Inf\"} 1\n"));
+        assert!(
+            text.contains("duration_seconds_bucket{route=\"/events/{contract_id}\",le=\"5\"} 0\n")
+        );
+        assert!(text
+            .contains("duration_seconds_bucket{route=\"/events/{contract_id}\",le=\"+Inf\"} 1\n"));
     }
 }
