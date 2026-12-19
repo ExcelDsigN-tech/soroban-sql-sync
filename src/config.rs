@@ -1,7 +1,19 @@
 use anyhow::{bail, Context, Result};
 use axum::http::HeaderValue;
 use std::net::SocketAddr;
-use std::{env, ffi::OsString, fmt, path::PathBuf};
+use std::{env, ffi::OsString, fmt, path::PathBuf, time::Duration};
+
+/// Ceiling we accept for the per-query deadline. A value above this
+/// would make the timeout meaningless (the client's own TCP read
+/// timeout would fire first) and lets a pathological filter hold
+/// a database connection for most of an hour — exactly what #130
+/// closes.
+const EVENTS_QUERY_TIMEOUT_MAX_MS: u64 = 10 * 60 * 1_000;
+
+/// Default per-query deadline for `/events`. Conservative: longer
+/// than any healthy query we have observed, short enough that a
+/// stuck one releases its connection before the pool drains.
+const EVENTS_QUERY_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 
 #[derive(Clone)]
 pub struct Config {
@@ -12,6 +24,11 @@ pub struct Config {
     pub galexie_dir: Option<PathBuf>,
     /// Browser origins allowed to read the API. Empty means no CORS headers.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    /// Per-query deadline for the `/events` endpoint (#130). The
+    /// handler cancels the query once this elapses and returns
+    /// 504 with a Problem+JSON body so the client knows it was
+    /// deadline-cut rather than crashed.
+    pub events_query_timeout: Duration,
 }
 
 // Hand-written so `{:?}` never prints the database URL (it holds the password).
@@ -24,8 +41,26 @@ impl fmt::Debug for Config {
             .field("api_addr", &self.api_addr)
             .field("galexie_dir", &self.galexie_dir)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("events_query_timeout", &self.events_query_timeout)
             .finish()
     }
+}
+
+fn parse_events_query_timeout(raw: &str) -> Result<Duration> {
+    let ms: u64 = raw.trim().parse().with_context(|| {
+        format!(
+            "EVENTS_QUERY_TIMEOUT_MS must be a non-negative integer in milliseconds, got {raw:?}"
+        )
+    })?;
+    if ms == 0 {
+        bail!("EVENTS_QUERY_TIMEOUT_MS must be greater than zero");
+    }
+    if ms > EVENTS_QUERY_TIMEOUT_MAX_MS {
+        bail!(
+            "EVENTS_QUERY_TIMEOUT_MS of {ms}ms exceeds the {EVENTS_QUERY_TIMEOUT_MAX_MS}ms ceiling"
+        );
+    }
+    Ok(Duration::from_millis(ms))
 }
 
 impl Config {
@@ -65,6 +100,10 @@ impl Config {
         let galexie_dir = lookup("GALEXIE_DIR").map(PathBuf::from);
         let cors_allowed_origins =
             parse_cors_origins(&var("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
+        let events_query_timeout = match var("EVENTS_QUERY_TIMEOUT_MS") {
+            Some(raw) => parse_events_query_timeout(&raw)?,
+            None => Duration::from_millis(EVENTS_QUERY_TIMEOUT_DEFAULT_MS),
+        };
 
         Ok(Config {
             database_url,
@@ -73,6 +112,7 @@ impl Config {
             api_addr,
             galexie_dir,
             cors_allowed_origins,
+            events_query_timeout,
         })
     }
 }
@@ -219,10 +259,40 @@ mod tests {
             api_addr: "127.0.0.1:3000".parse().unwrap(),
             galexie_dir: None,
             cors_allowed_origins: vec![],
+            events_query_timeout: Duration::from_millis(EVENTS_QUERY_TIMEOUT_DEFAULT_MS),
         };
         let out = format!("{cfg:?}");
         assert!(!out.contains("s3cret"));
         assert!(out.contains("<redacted>"));
+    }
+
+    #[test]
+    fn events_query_timeout_defaults_and_overrides() {
+        let cfg = Config::from_lookup(lookup(&REQUIRED)).unwrap();
+        assert_eq!(
+            cfg.events_query_timeout,
+            Duration::from_millis(EVENTS_QUERY_TIMEOUT_DEFAULT_MS)
+        );
+
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("EVENTS_QUERY_TIMEOUT_MS", "5000"));
+        let cfg = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(cfg.events_query_timeout, Duration::from_millis(5000));
+    }
+
+    #[test]
+    fn events_query_timeout_rejects_zero_negative_and_over_ceiling() {
+        for (bad, expected_fragment) in [
+            ("0", "greater than zero"),
+            ("not a number", "non-negative integer"),
+            ("-500", "non-negative integer"),
+            ("99999999999", "ceiling"),
+        ] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(("EVENTS_QUERY_TIMEOUT_MS", bad));
+            let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+            assert!(err.contains(expected_fragment), "{bad}: {err}");
+        }
     }
 
     #[test]
