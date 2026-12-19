@@ -175,15 +175,15 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 |----------|----------|---------|--------|---------|
 | `DATABASE_URL` | Yes | — | PostgreSQL connection URL | `postgres://postgres:password@localhost:5432/soroban_sql_sync` |
 | `SOROBAN_RPC_URL` | Yes | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
-| `CONTRACT_IDS` | Yes | — | Comma-separated contract IDs; whitespace is trimmed and empty entries are dropped | `CA123456789ABCDEF,CA987654321FEDCBA` |
+| `CONTRACT_IDS` | Yes | — | Comma-separated `C...` contract strkeys; whitespace is trimmed and empty entries are dropped | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
 | `API_ADDR` | No | `127.0.0.1:3000` | Socket address, `host:port` | `0.0.0.0:3000` |
 | `CORS_ALLOWED_ORIGINS` | No | empty (no CORS headers) | Comma-separated browser origins, each `scheme://host[:port]` without a path, trailing slash or wildcard | `http://localhost:5173,https://dashboard.example.com` |
 | `GALEXIE_DIR` | No | — | Root of a SEP-54 Galexie store (`.xdr.zst` files) | `/data/ledger-meta-store/data` |
-| `RUST_LOG` | No | — | `tracing` filter level | `info` |
+| `RUST_LOG` | No | `info` | `tracing` filter level | `info` |
 
-A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
+A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. Each contract ID must be a `C...` strkey, or start-up fails with a message that names the bad value. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
 
-`RUST_LOG` is listed for completeness: it is present in `.env.example`, but it has no effect until [#34](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/34) is fixed.
+`RUST_LOG` is active. When it is unset, logs default to the `info` level.
 
 ### Checks
 
