@@ -286,7 +286,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         .ok_or_else(|| anyhow!("GALEXIE_DIR environment variable not set"))?;
     let config = Config::from_env()?;
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(config.database_max_connections)
         .connect(&config.database_url)
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;

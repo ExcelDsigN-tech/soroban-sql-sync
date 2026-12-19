@@ -12,6 +12,9 @@ pub struct Config {
     pub galexie_dir: Option<PathBuf>,
     /// Browser origins allowed to read the API. Empty means no CORS headers.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    pub poll_interval_ms: u64,
+    pub rpc_batch_limit: usize,
+    pub database_max_connections: u32,
 }
 
 // Hand-written so `{:?}` never prints the database URL (it holds the password).
@@ -24,6 +27,9 @@ impl fmt::Debug for Config {
             .field("api_addr", &self.api_addr)
             .field("galexie_dir", &self.galexie_dir)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("rpc_batch_limit", &self.rpc_batch_limit)
+            .field("database_max_connections", &self.database_max_connections)
             .finish()
     }
 }
@@ -65,6 +71,27 @@ impl Config {
         let galexie_dir = lookup("GALEXIE_DIR").map(PathBuf::from);
         let cors_allowed_origins =
             parse_cors_origins(&var("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
+        let poll_interval_ms = parse_u64_var(
+            "POLL_INTERVAL_MS",
+            var("POLL_INTERVAL_MS").as_deref(),
+            5_000,
+            1,
+            u64::MAX,
+        )?;
+        let rpc_batch_limit = parse_usize_var(
+            "RPC_BATCH_LIMIT",
+            var("RPC_BATCH_LIMIT").as_deref(),
+            100,
+            1,
+            10_000,
+        )?;
+        let database_max_connections = parse_u32_var(
+            "DATABASE_MAX_CONNECTIONS",
+            var("DATABASE_MAX_CONNECTIONS").as_deref(),
+            10,
+            2,
+            u32::MAX,
+        )?;
 
         Ok(Config {
             database_url,
@@ -73,8 +100,50 @@ impl Config {
             api_addr,
             galexie_dir,
             cors_allowed_origins,
+            poll_interval_ms,
+            rpc_batch_limit,
+            database_max_connections,
         })
     }
+}
+
+fn parse_u64_var(
+    name: &str,
+    raw: Option<&str>,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    let value: u64 = raw
+        .parse()
+        .with_context(|| format!("{name} must be an integer"))?;
+    if value < min || value > max {
+        bail!("{name} must be between {min} and {max}");
+    }
+    Ok(value)
+}
+
+fn parse_usize_var(
+    name: &str,
+    raw: Option<&str>,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize> {
+    Ok(parse_u64_var(name, raw, default as u64, min as u64, max as u64)? as usize)
+}
+
+fn parse_u32_var(
+    name: &str,
+    raw: Option<&str>,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32> {
+    Ok(parse_u64_var(name, raw, u64::from(default), u64::from(min), u64::from(max))? as u32)
 }
 
 /// Parses a comma-separated list of origins. Browsers send an origin as exactly
@@ -219,6 +288,9 @@ mod tests {
             api_addr: "127.0.0.1:3000".parse().unwrap(),
             galexie_dir: None,
             cors_allowed_origins: vec![],
+            poll_interval_ms: 5_000,
+            rpc_batch_limit: 100,
+            database_max_connections: 10,
         };
         let out = format!("{cfg:?}");
         assert!(!out.contains("s3cret"));
@@ -246,6 +318,54 @@ mod tests {
         ] {
             let err = parse_cors_origins(bad).unwrap_err().to_string();
             assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn poll_batch_and_pool_sizes_default_when_unset() {
+        let cfg = Config::from_lookup(lookup(&REQUIRED)).unwrap();
+        assert_eq!(cfg.poll_interval_ms, 5_000);
+        assert_eq!(cfg.rpc_batch_limit, 100);
+        assert_eq!(cfg.database_max_connections, 10);
+    }
+
+    #[test]
+    fn poll_batch_and_pool_sizes_can_be_set() {
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("POLL_INTERVAL_MS", "1500"));
+        pairs.push(("RPC_BATCH_LIMIT", "250"));
+        pairs.push(("DATABASE_MAX_CONNECTIONS", "4"));
+        let cfg = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(cfg.poll_interval_ms, 1_500);
+        assert_eq!(cfg.rpc_batch_limit, 250);
+        assert_eq!(cfg.database_max_connections, 4);
+    }
+
+    #[test]
+    fn invalid_poll_interval_is_rejected_by_name() {
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("POLL_INTERVAL_MS", "0"));
+        let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+        assert!(err.contains("POLL_INTERVAL_MS"), "{err}");
+    }
+
+    #[test]
+    fn invalid_rpc_batch_limit_is_rejected_by_name() {
+        for bad in ["0", "10001", "nope"] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(("RPC_BATCH_LIMIT", bad));
+            let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+            assert!(err.contains("RPC_BATCH_LIMIT"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_database_max_connections_is_rejected_by_name() {
+        for bad in ["1", "0", "many"] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(("DATABASE_MAX_CONNECTIONS", bad));
+            let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+            assert!(err.contains("DATABASE_MAX_CONNECTIONS"), "{bad}: {err}");
         }
     }
 }

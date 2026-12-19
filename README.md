@@ -126,6 +126,16 @@ curl http://127.0.0.1:3000/health
 
 This starts PostgreSQL 17 and the indexer, which applies the migrations. The first build compiles every dependency and takes several minutes.
 
+Published images are available from GHCR after a `v*` release tag:
+
+```bash
+docker run --rm -p 3000:3000 \
+  -e DATABASE_URL=postgres://postgres:password@host.docker.internal:5432/soroban_sql_sync \
+  -e SOROBAN_RPC_URL=https://soroban-testnet.stellar.org \
+  -e CONTRACT_IDS=CA123456789ABCDEF \
+  ghcr.io/exceldsign-tech/soroban-sql-sync:latest
+```
+
 The app reads `.env`, except for `DATABASE_URL` and `API_ADDR`, which Compose sets itself. Compose also reads these optional settings from `.env`:
 
 | Variable | Default | Description |
@@ -179,6 +189,9 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 | `API_ADDR` | No | `127.0.0.1:3000` | Socket address, `host:port` | `0.0.0.0:3000` |
 | `CORS_ALLOWED_ORIGINS` | No | empty (no CORS headers) | Comma-separated browser origins, each `scheme://host[:port]` without a path, trailing slash or wildcard | `http://localhost:5173,https://dashboard.example.com` |
 | `GALEXIE_DIR` | No | — | Root of a SEP-54 Galexie store (`.xdr.zst` files) | `/data/ledger-meta-store/data` |
+| `POLL_INTERVAL_MS` | No | `5000` | Listener poll interval in milliseconds; must be at least 1 | `1500` |
+| `RPC_BATCH_LIMIT` | No | `100` | `getEvents` page size, 1 to 10000 | `250` |
+| `DATABASE_MAX_CONNECTIONS` | No | `10` | PostgreSQL pool size; must be at least 2 | `4` |
 | `RUST_LOG` | No | — | `tracing` filter level | `info` |
 
 A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
@@ -299,7 +312,7 @@ Error responses use a consistent JSON shape:
 }
 ```
 
-Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs.
+Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs. The value is accepted only when it is 1 to 128 characters of `[A-Za-z0-9._-]`; any other value is ignored and a new id is generated.
 
 ### Calling the API from a browser
 

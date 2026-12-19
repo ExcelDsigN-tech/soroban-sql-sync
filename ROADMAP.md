@@ -30,7 +30,7 @@ Goal: index live events from a Soroban RPC endpoint into PostgreSQL.
 - [ ] Re-decode stored `decode_error` rows ([#160](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/160))
 - [ ] Support more than 5 contract IDs per listener ([#33](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/33))
 - [ ] Test that a failed batch write leaves the checkpoint unchanged ([#127](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/127))
-- [ ] Log each ingested event at debug level without its payload ([#133](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/133))
+- [x] Log each ingested event at debug level without its payload ([#133](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/133))
 
 ## Phase 3: Access (in progress)
 
@@ -50,7 +50,7 @@ Goal: make indexed data easy to read.
 - [ ] Route tests for the remaining `/events` validation errors ([#46](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/46))
 - [ ] Return the RPC event id and ledger close time in `/events` ([#128](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/128))
 - [ ] Time out slow `/events` queries ([#130](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/130))
-- [ ] Limit the length and characters of `x-correlation-id` ([#131](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/131))
+- [x] Limit the length and characters of `x-correlation-id` ([#131](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/131))
 - [x] Database tests for event filters, ordering and paging ([#153](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/153))
 
 ## Phase 4: Production readiness (planned)
@@ -76,8 +76,8 @@ Goal: make indexed data easy to read.
 - [x] Server-appropriate release build profile ([#35](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/35))
 - [ ] Load testing with many contracts ([#161](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/161))
 - [ ] Composite index for the events-by-contract query ([#129](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/129))
-- [ ] Poll interval, batch size and pool size from the environment ([#132](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/132))
-- [ ] Publish the Docker image to GHCR on release tags ([#134](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/134))
+- [x] Poll interval, batch size and pool size from the environment ([#132](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/132))
+- [x] Publish the Docker image to GHCR on release tags ([#134](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/134))
 - [x] Check dependencies for security advisories in CI ([#135](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/135))
 - [ ] Replace chrono, which RustSec marks unmaintained ([#159](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/159))
 - [x] Sample contract in its own crate ([#16](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/16))
