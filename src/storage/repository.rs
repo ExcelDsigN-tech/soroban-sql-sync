@@ -312,6 +312,361 @@ mod tests {
         assert_eq!(repo.get_latest_ledger().await.unwrap(), Some(121));
     }
 
+    // ── filter, ordering, and paging tests (#153) ────────────────────────────
+
+    /// Seed helper: insert N events for the given contract across consecutive
+    /// ledgers, with alternating event types "transfer" and "mint".
+    async fn seed_events(
+        pool: &PgPool,
+        contract_id: &str,
+        start_ledger: u64,
+        count: u64,
+    ) -> Vec<String> {
+        let decoder = XdrDecoder::new();
+        // A minimal valid XDR payload: Symbol("transfer") topic + U32(1) value.
+        let transfer_payload = serde_json::json!({
+            "id": "placeholder",
+            "type": "contract",
+            "topic": ["AAAADwAAAAh0cmFuc2Zlcg=="],
+            "value": "AAAAAwAAAAE=",
+        })
+        .to_string();
+        let mint_payload = serde_json::json!({
+            "id": "placeholder",
+            "type": "contract",
+            "topic": ["AAAADwAAAARtaW50"],
+            "value": "AAAAAwAAAAI=",
+        })
+        .to_string();
+
+        let mut event_ids = Vec::new();
+        let repo = EventRepository::new(pool.clone());
+        for i in 0..count {
+            let ledger = start_ledger + i;
+            let event_id = format!("{:019}-{:010}-{}", ledger, 0, contract_id);
+            let payload = if i % 2 == 0 {
+                &transfer_payload
+            } else {
+                &mint_payload
+            };
+            let raw = RawEvent {
+                event_id: event_id.clone(),
+                ledger_seq: ledger,
+                ledger_closed_at: format!("2026-01-{:02}T00:00:00Z", (i % 28) + 1),
+                tx_hash: format!("tx-{ledger}"),
+                contract_id: contract_id.to_string(),
+                xdr_payload: payload.to_string(),
+            };
+            let decoded = decoder.decode_non_fatal(&raw);
+            repo.store_events(&[(raw, decoded)]).await.unwrap();
+            event_ids.push(event_id);
+        }
+        event_ids
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn filter_from_ledger(pool: PgPool) {
+        seed_events(&pool, "CFILTER1", 100, 10).await;
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            from_ledger: Some(105),
+            limit: 100,
+            ..Default::default()
+        };
+        let events = repo
+            .get_events_by_contract_filtered("CFILTER1", &filters)
+            .await
+            .unwrap();
+        assert!(
+            events.iter().all(|e| e.ledger_seq >= 105),
+            "all returned events must be at or above from_ledger=105"
+        );
+        assert_eq!(events.len(), 5);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn filter_to_ledger(pool: PgPool) {
+        seed_events(&pool, "CFILTER2", 200, 10).await;
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            to_ledger: Some(204),
+            limit: 100,
+            ..Default::default()
+        };
+        let events = repo
+            .get_events_by_contract_filtered("CFILTER2", &filters)
+            .await
+            .unwrap();
+        assert!(
+            events.iter().all(|e| e.ledger_seq <= 204),
+            "all returned events must be at or below to_ledger=204"
+        );
+        assert_eq!(events.len(), 5);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn filter_from_and_to_ledger_combined(pool: PgPool) {
+        seed_events(&pool, "CFILTER3", 300, 20).await;
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            from_ledger: Some(305),
+            to_ledger: Some(314),
+            limit: 100,
+            ..Default::default()
+        };
+        let events = repo
+            .get_events_by_contract_filtered("CFILTER3", &filters)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 10);
+        assert!(events
+            .iter()
+            .all(|e| e.ledger_seq >= 305 && e.ledger_seq <= 314));
+
+        let combined_filters = EventFilters {
+            from_ledger: Some(305),
+            to_ledger: Some(314),
+            event_type: Some("transfer".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        let combined = repo
+            .get_events_by_contract_filtered("CFILTER3", &combined_filters)
+            .await
+            .unwrap();
+        assert_eq!(combined.len(), 5);
+        assert!(combined.iter().all(|e| {
+            e.ledger_seq >= 305
+                && e.ledger_seq <= 314
+                && e.event_type.as_deref() == Some("transfer")
+        }));
+        assert_eq!(
+            repo.count_events_by_contract_filtered("CFILTER3", &combined_filters)
+                .await
+                .unwrap(),
+            5
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn filter_by_event_type(pool: PgPool) {
+        // 10 events: even ledgers → "transfer", odd → "mint"
+        seed_events(&pool, "CFILTER4", 400, 10).await;
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            event_type: Some("transfer".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        let events = repo
+            .get_events_by_contract_filtered("CFILTER4", &filters)
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|e| e.event_type.as_deref() == Some("transfer")),
+            "only transfer events should be returned"
+        );
+        assert_eq!(events.len(), 5);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn results_are_newest_first(pool: PgPool) {
+        seed_events(&pool, "CORDER1", 500, 5).await;
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            limit: 100,
+            ..Default::default()
+        };
+        let events = repo
+            .get_events_by_contract_filtered("CORDER1", &filters)
+            .await
+            .unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.ledger_seq).collect();
+        let mut sorted = seqs.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(seqs, sorted, "events must be returned newest-first");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn paging_returns_correct_windows(pool: PgPool) {
+        seed_events(&pool, "CPAGE1", 600, 10).await;
+
+        let repo = EventRepository::new(pool.clone());
+
+        let page1 = repo
+            .get_events_by_contract_filtered(
+                "CPAGE1",
+                &EventFilters {
+                    limit: 4,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let page2 = repo
+            .get_events_by_contract_filtered(
+                "CPAGE1",
+                &EventFilters {
+                    limit: 4,
+                    offset: 4,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let page3 = repo
+            .get_events_by_contract_filtered(
+                "CPAGE1",
+                &EventFilters {
+                    limit: 4,
+                    offset: 8,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(page1.len(), 4);
+        assert_eq!(page2.len(), 4);
+        assert_eq!(page3.len(), 2, "last page should have remaining 2 events");
+
+        // No ID should appear in more than one page.
+        let ids1: std::collections::HashSet<i64> = page1.iter().map(|e| e.id).collect();
+        let ids2: std::collections::HashSet<i64> = page2.iter().map(|e| e.id).collect();
+        let ids3: std::collections::HashSet<i64> = page3.iter().map(|e| e.id).collect();
+        assert!(ids1.is_disjoint(&ids2));
+        assert!(ids1.is_disjoint(&ids3));
+        assert!(ids2.is_disjoint(&ids3));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn page_past_the_end_returns_empty(pool: PgPool) {
+        seed_events(&pool, "CPAGE2", 700, 3).await;
+
+        let repo = EventRepository::new(pool);
+        let events = repo
+            .get_events_by_contract_filtered(
+                "CPAGE2",
+                &EventFilters {
+                    limit: 10,
+                    offset: 100,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(events.is_empty(), "offset past end must return empty vec");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn count_matches_filtered_results(pool: PgPool) {
+        seed_events(&pool, "CCOUNT1", 800, 10).await;
+
+        let repo = EventRepository::new(pool);
+
+        // No filters: count must equal the total seeded.
+        let filters_all = EventFilters {
+            limit: 100,
+            ..Default::default()
+        };
+        let count_all = repo
+            .count_events_by_contract_filtered("CCOUNT1", &filters_all)
+            .await
+            .unwrap();
+        assert_eq!(count_all, 10);
+
+        // Type filter: 5 "transfer" out of 10.
+        let filters_type = EventFilters {
+            event_type: Some("transfer".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        let count_type = repo
+            .count_events_by_contract_filtered("CCOUNT1", &filters_type)
+            .await
+            .unwrap();
+        let events_type = repo
+            .get_events_by_contract_filtered("CCOUNT1", &filters_type)
+            .await
+            .unwrap();
+        assert_eq!(count_type, events_type.len() as i64);
+        assert_eq!(count_type, 5);
+
+        // Ledger range: 4 events in ledgers 805 to 808, matching the getter.
+        let filters_ledger = EventFilters {
+            from_ledger: Some(805),
+            to_ledger: Some(808),
+            limit: 100,
+            ..Default::default()
+        };
+        let count_ledger = repo
+            .count_events_by_contract_filtered("CCOUNT1", &filters_ledger)
+            .await
+            .unwrap();
+        let events_ledger = repo
+            .get_events_by_contract_filtered("CCOUNT1", &filters_ledger)
+            .await
+            .unwrap();
+        assert_eq!(count_ledger, events_ledger.len() as i64);
+        assert_eq!(count_ledger, 4);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn filters_are_isolated_between_contracts(pool: PgPool) {
+        // Events for two different contracts must not bleed across queries.
+        seed_events(&pool, "CISOL1", 900, 5).await;
+        seed_events(&pool, "CISOL2", 900, 8).await;
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            limit: 100,
+            ..Default::default()
+        };
+
+        let isol1 = repo
+            .get_events_by_contract_filtered("CISOL1", &filters)
+            .await
+            .unwrap();
+        let isol2 = repo
+            .get_events_by_contract_filtered("CISOL2", &filters)
+            .await
+            .unwrap();
+
+        assert_eq!(isol1.len(), 5);
+        assert_eq!(isol2.len(), 8);
+        assert!(isol1.iter().all(|e| e.contract_id == "CISOL1"));
+        assert!(isol2.iter().all(|e| e.contract_id == "CISOL2"));
+
+        // Count must also be isolated.
+        let c1 = repo
+            .count_events_by_contract_filtered("CISOL1", &filters)
+            .await
+            .unwrap();
+        let c2 = repo
+            .count_events_by_contract_filtered("CISOL2", &filters)
+            .await
+            .unwrap();
+        assert_eq!(c1, 5);
+        assert_eq!(c2, 8);
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "needs PostgreSQL: set DATABASE_URL"]
     async fn checkpoint_age_is_the_time_since_the_last_save(pool: PgPool) {

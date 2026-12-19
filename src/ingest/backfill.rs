@@ -1,12 +1,16 @@
 //! Extraction of contract events from Galexie ledger-close metadata.
 
 use crate::{
-    config::Config, ingest::galexie::GalexieStore, storage::EventRepository, types::RawEvent,
+    config::Config,
+    ingest::galexie::{read_file, GalexieStore},
+    storage::EventRepository,
+    types::RawEvent,
 };
 use anyhow::{anyhow, Context, Result};
 use std::{collections::BTreeSet, path::PathBuf};
 use stellar_xdr::{
-    ContractEvent, ContractEventBody, LedgerCloseMeta, Limits, TransactionMeta, WriteXdr,
+    ContractEvent, ContractEventBody, LedgerCloseMeta, Limits, TransactionEventStage,
+    TransactionMeta, WriteXdr,
 };
 
 /// Event id in the format Soroban RPC's `getEvents` uses: `<TOID>-<event index>`.
@@ -73,6 +77,122 @@ fn meta_version(meta: &TransactionMeta) -> u32 {
     }
 }
 
+/// TOID transaction field that stellar-rpc gives `AfterAllTxs` events (`toid.TransactionMask`).
+pub const AFTER_ALL_TXS_TX: u32 = (1 << 20) - 1;
+/// TOID operation field that stellar-rpc gives `AfterTx` events (`toid.OperationMask`).
+pub const AFTER_TX_OP: u32 = (1 << 12) - 1;
+
+/// One contract event at its getEvents cursor position.
+struct Positioned<'a> {
+    tx_order: u32,
+    op_index: u32,
+    event_index: u32,
+    tx: usize,
+    event: &'a ContractEvent,
+}
+
+/// Every contract event of a ledger, at the cursor stellar-rpc assigns, in its
+/// ascending cursor order (`rpcv2/stores/event/extract.go`):
+///
+/// 1. `BeforeAllTxs` transaction events of every transaction, at TOID
+///    `(ledger, 0, 0)`, indexed across the whole ledger in apply order;
+/// 2. per transaction in apply order: its operation events at
+///    `(ledger, tx, op)`, indexed within the operation, then its `AfterTx`
+///    events at `(ledger, tx, AFTER_TX_OP)`, indexed within the transaction;
+/// 3. `AfterAllTxs` events of every transaction at `(ledger, AFTER_ALL_TXS_TX, 0)`,
+///    indexed across the whole ledger.
+///
+/// Transactions are numbered by application order from 1. A V3 transaction's
+/// `soroban_meta.events` are the events of its single operation, operation 0.
+fn positioned_events<'a>(metas: &[&'a TransactionMeta]) -> Result<Vec<Positioned<'a>>> {
+    let stage_events =
+        |meta: &'a TransactionMeta, stage: TransactionEventStage| -> Vec<&'a ContractEvent> {
+            match meta {
+                TransactionMeta::V4(m) => m
+                    .events
+                    .iter()
+                    .filter(|e| e.stage == stage)
+                    .map(|e| &e.event)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+    let order = |tx: usize| u32::try_from(tx + 1).context("transaction count exceeds u32");
+    let mut out = Vec::new();
+
+    let mut before = 0u32;
+    for (tx, meta) in metas.iter().enumerate() {
+        for event in stage_events(meta, TransactionEventStage::BeforeAllTxs) {
+            out.push(Positioned {
+                tx_order: 0,
+                op_index: 0,
+                event_index: before,
+                tx,
+                event,
+            });
+            before += 1;
+        }
+    }
+
+    for (tx, meta) in metas.iter().enumerate() {
+        let tx_order = order(tx)?;
+        let operations: Vec<Vec<&ContractEvent>> = match meta {
+            TransactionMeta::V4(m) => m
+                .operations
+                .iter()
+                .map(|op| op.events.iter().collect())
+                .collect(),
+            TransactionMeta::V3(m) => vec![m
+                .soroban_meta
+                .as_ref()
+                .map(|soroban| soroban.events.iter().collect())
+                .unwrap_or_default()],
+            _ => Vec::new(),
+        };
+        for (op_index, events) in operations.into_iter().enumerate() {
+            let op_index = u32::try_from(op_index).context("operation count exceeds u32")?;
+            for (event_index, event) in events.into_iter().enumerate() {
+                let event_index = u32::try_from(event_index).context("event count exceeds u32")?;
+                out.push(Positioned {
+                    tx_order,
+                    op_index,
+                    event_index,
+                    tx,
+                    event,
+                });
+            }
+        }
+        for (event_index, event) in stage_events(meta, TransactionEventStage::AfterTx)
+            .into_iter()
+            .enumerate()
+        {
+            let event_index = u32::try_from(event_index).context("event count exceeds u32")?;
+            out.push(Positioned {
+                tx_order,
+                op_index: AFTER_TX_OP,
+                event_index,
+                tx,
+                event,
+            });
+        }
+    }
+
+    let mut after_all = 0u32;
+    for (tx, meta) in metas.iter().enumerate() {
+        for event in stage_events(meta, TransactionEventStage::AfterAllTxs) {
+            out.push(Positioned {
+                tx_order: AFTER_ALL_TXS_TX,
+                op_index: 0,
+                event_index: after_all,
+                tx,
+                event,
+            });
+            after_all += 1;
+        }
+    }
+    Ok(out)
+}
+
 fn extract_transactions<'a, T, I, F, H>(
     transactions: I,
     tx_meta: F,
@@ -88,68 +208,42 @@ where
     F: Fn(&'a T) -> &'a TransactionMeta,
     H: Fn(&'a T) -> String,
 {
-    let mut skipped_versions = BTreeSet::new();
-    for (index, transaction) in transactions.enumerate() {
-        // RPC numbers transactions by application order, starting at 1.
-        let tx_order = u32::try_from(index + 1).context("transaction count exceeds u32")?;
-        let meta = tx_meta(transaction);
+    let transactions: Vec<&'a T> = transactions.collect();
+    let metas: Vec<&'a TransactionMeta> = transactions.iter().map(|t| tx_meta(t)).collect();
 
-        // Each group is (operation index, events). V4 keeps events per operation.
-        // V3 has one transaction-level list, which is treated as operation 0.
-        let groups: Vec<(u32, Vec<&ContractEvent>)> = match meta {
-            TransactionMeta::V4(m) => m
-                .operations
-                .iter()
-                .enumerate()
-                .map(|(op_index, op)| {
-                    let events: Vec<&ContractEvent> = op.events.iter().collect();
-                    (op_index as u32, events)
-                })
-                .collect(),
-            TransactionMeta::V3(m) => {
-                let events: Vec<&ContractEvent> = m
-                    .soroban_meta
-                    .as_ref()
-                    .map(|soroban| soroban.events.iter().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                vec![(0, events)]
-            }
-            other => {
-                skipped_versions.insert(meta_version(other));
-                continue;
-            }
+    let skipped_versions: BTreeSet<u32> = metas
+        .iter()
+        .filter(|meta| !matches!(meta, TransactionMeta::V3(_) | TransactionMeta::V4(_)))
+        .map(|meta| meta_version(meta))
+        .collect();
+
+    // Positions count every event, including ones without a contract id or for
+    // other contracts, so indexes match RPC; filtering happens afterwards.
+    for p in positioned_events(&metas)? {
+        let Some(contract_id) = p.event.contract_id.as_ref().map(ToString::to_string) else {
+            continue;
         };
-
-        for (op_index, events) in groups {
-            // Counts every event in the group, including ones without a
-            // contract id, so the index matches RPC's position numbering.
-            for (event_index, event) in events.into_iter().enumerate() {
-                let Some(contract_id) = event.contract_id.as_ref().map(ToString::to_string) else {
-                    continue;
-                };
-                if !contracts
-                    .iter()
-                    .any(|configured| configured == &contract_id)
-                {
-                    continue;
-                }
-                let ContractEventBody::V0(body) = &event.body;
-                let topics: Vec<String> = body
-                    .topics
-                    .iter()
-                    .map(|topic| topic.to_xdr_base64(Limits::none()))
-                    .collect::<std::result::Result<_, _>>()?;
-                let value = body.data.to_xdr_base64(Limits::none())?;
-                output.push(RawEvent {
-                    event_id: event_id(ledger_seq, tx_order, op_index, event_index as u32),
-                    ledger_seq: u64::from(ledger_seq),
-                    ledger_closed_at: ledger_closed_at.to_string(),
-                    tx_hash: tx_hash(transaction),
-                    contract_id,
-                    xdr_payload: serde_json::json!({ "topic": topics, "value": value }).to_string(),
-                });
-            }
+        if !contracts
+            .iter()
+            .any(|configured| configured == &contract_id)
+        {
+            continue;
         }
+        let ContractEventBody::V0(body) = &p.event.body;
+        let topics: Vec<String> = body
+            .topics
+            .iter()
+            .map(|topic| topic.to_xdr_base64(Limits::none()))
+            .collect::<std::result::Result<_, _>>()?;
+        let value = body.data.to_xdr_base64(Limits::none())?;
+        output.push(RawEvent {
+            event_id: event_id(ledger_seq, p.tx_order, p.op_index, p.event_index),
+            ledger_seq: u64::from(ledger_seq),
+            ledger_closed_at: ledger_closed_at.to_string(),
+            tx_hash: tx_hash(transactions[p.tx]),
+            contract_id,
+            xdr_payload: serde_json::json!({ "topic": topics, "value": value }).to_string(),
+        });
     }
 
     if !skipped_versions.is_empty() {
@@ -179,6 +273,12 @@ pub fn ledger_closed_at(meta: &LedgerCloseMeta) -> Result<String> {
 
 /// Replays a range of Galexie ledger-close metadata through the normal event repository.
 /// This deliberately does not update the live listener checkpoint.
+///
+/// The range is streamed one Galexie file at a time: each file is decoded,
+/// its events are stored, and it is dropped before the next file is read, so
+/// memory use does not grow with the range. Progress is logged per file. If a
+/// run stops part way, the error names the `--from` ledger to resume at;
+/// storing is idempotent on `event_id`, so overlapping reruns are safe.
 pub async fn run(args: &[String]) -> Result<()> {
     let (from, to) = parse_range(args)?;
     let dir = std::env::var_os("GALEXIE_DIR")
@@ -191,34 +291,140 @@ pub async fn run(args: &[String]) -> Result<()> {
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    let repository = EventRepository::new(pool);
-    let decoder = super::decoder::XdrDecoder::new();
-    let ledgers = GalexieStore::new(dir).read_range(from, to)?;
-
-    let found: BTreeSet<u32> = ledgers.iter().map(|(ledger, _)| *ledger).collect();
-    for ledger in (from..=to).filter(|ledger| !found.contains(ledger)) {
-        tracing::warn!(
-            ledger,
-            "no ledger metadata in the Galexie store for this ledger"
-        );
-    }
-
-    for (ledger, meta) in ledgers {
-        let closed_at = ledger_closed_at(&meta)?;
-        let raw_events = extract_events(&meta, ledger, &closed_at, &config.contract_ids)?;
-        let batch = raw_events
-            .iter()
-            .map(|raw| (raw.clone(), decoder.decode_non_fatal(raw)))
-            .collect::<Vec<_>>();
-        let stored = repository.store_events(&batch).await?;
-        tracing::info!(
-            ledger,
-            events = raw_events.len(),
-            stored,
-            "backfilled ledger"
-        );
-    }
+    let mut sink = RepositorySink {
+        repository: EventRepository::new(pool),
+        decoder: super::decoder::XdrDecoder::new(),
+    };
+    let summary = backfill_range(
+        &GalexieStore::new(dir),
+        from,
+        to,
+        &config.contract_ids,
+        &mut sink,
+    )
+    .await?;
+    tracing::info!(
+        from,
+        to,
+        files = summary.files,
+        ledgers = summary.ledgers,
+        events = summary.events,
+        stored = summary.stored,
+        "backfill finished"
+    );
     Ok(())
+}
+
+/// Where backfill puts the events of one Galexie file.
+trait EventSink {
+    /// Stores the events and returns how many were new.
+    async fn store(&mut self, events: &[RawEvent]) -> Result<u64>;
+}
+
+struct RepositorySink {
+    repository: EventRepository,
+    decoder: super::decoder::XdrDecoder,
+}
+
+impl EventSink for RepositorySink {
+    async fn store(&mut self, events: &[RawEvent]) -> Result<u64> {
+        let batch = events
+            .iter()
+            .map(|raw| (raw.clone(), self.decoder.decode_non_fatal(raw)))
+            .collect::<Vec<_>>();
+        self.repository.store_events(&batch).await
+    }
+}
+
+/// Totals for one backfill run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Summary {
+    files: usize,
+    ledgers: u64,
+    events: usize,
+    stored: u64,
+}
+
+/// Streams `from..=to` out of the store into `sink`, one file at a time.
+///
+/// Files are visited in ledger order. A ledger already seen in an earlier
+/// (overlapping) file is skipped, and missing ledgers are reported as ranges,
+/// so the only per-run state is a counter and memory stays flat.
+async fn backfill_range<S: EventSink>(
+    store: &GalexieStore,
+    from: u32,
+    to: u32,
+    contracts: &[String],
+    sink: &mut S,
+) -> Result<Summary> {
+    let files = store.files_in_range(from, to)?;
+    let mut summary = Summary::default();
+    // The next ledger to store. u64 so `to + 1` cannot overflow at u32::MAX.
+    let mut next_expected = u64::from(from);
+    // Every ledger before this one has been stored (or is missing from the store).
+    let mut resume_from = next_expected;
+
+    for (number, file) in files.iter().enumerate() {
+        let resume = |resume_from: u64| {
+            format!(
+                "backfill stopped at {}; ledgers before {resume_from} are stored, \
+                 resume with --from {resume_from} --to {to}",
+                file.path.display()
+            )
+        };
+        let ledgers = read_file(file, from, to).with_context(|| resume(resume_from))?;
+
+        let mut events = Vec::new();
+        let mut ledger_count = 0u64;
+        for (ledger, meta) in ledgers {
+            let sequence = u64::from(ledger);
+            if sequence < next_expected {
+                tracing::debug!(ledger, path = %file.path.display(), "skipping ledger already read from an earlier file");
+                continue;
+            }
+            warn_missing(next_expected, sequence - 1);
+            let closed_at = ledger_closed_at(&meta).with_context(|| resume(resume_from))?;
+            events.extend(
+                extract_events(&meta, ledger, &closed_at, contracts)
+                    .with_context(|| resume(resume_from))?,
+            );
+            ledger_count += 1;
+            next_expected = sequence + 1;
+        }
+
+        let stored = sink
+            .store(&events)
+            .await
+            .with_context(|| resume(resume_from))?;
+        resume_from = next_expected;
+        summary.files += 1;
+        summary.ledgers += ledger_count;
+        summary.events += events.len();
+        summary.stored += stored;
+        tracing::info!(
+            file = number + 1,
+            files = files.len(),
+            path = %file.path.display(),
+            ledgers = ledger_count,
+            events = events.len(),
+            stored,
+            next_ledger = resume_from,
+            "backfilled file"
+        );
+    }
+    warn_missing(next_expected, u64::from(to));
+    Ok(summary)
+}
+
+fn warn_missing(first: u64, last: u64) {
+    if first <= last {
+        tracing::warn!(
+            first,
+            last,
+            missing = last - first + 1,
+            "no ledger metadata in the Galexie store for these ledgers"
+        );
+    }
 }
 
 fn parse_range(args: &[String]) -> Result<(u32, u32)> {
@@ -253,6 +459,456 @@ mod tests {
     #[test]
     fn event_index_is_zero_based() {
         assert_eq!(event_id(1500, 3, 0, 0), "0000006442450956288-0000000000");
+    }
+
+    use stellar_xdr::{
+        ContractEventType, ContractEventV0, ContractId, Hash, LedgerCloseMetaV1, OperationMetaV2,
+        ReadXdr, ScVal, SorobanTransactionMeta, TransactionEvent, TransactionMetaV3,
+        TransactionMetaV4, TransactionResultMeta, TransactionResultPair,
+    };
+
+    const LEDGER: u32 = 1500;
+
+    fn contract(byte: u8) -> ContractId {
+        ContractId(Hash([byte; 32]))
+    }
+
+    /// A contract event whose data is `tag`, so tests can tell events apart.
+    fn event(contract_id: Option<ContractId>, tag: u32) -> ContractEvent {
+        ContractEvent {
+            contract_id,
+            type_: ContractEventType::Contract,
+            body: ContractEventBody::V0(ContractEventV0 {
+                topics: Default::default(),
+                data: ScVal::U32(tag),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn staged(stage: TransactionEventStage, event: ContractEvent) -> TransactionEvent {
+        TransactionEvent { stage, event }
+    }
+
+    fn v4(operations: Vec<Vec<ContractEvent>>, events: Vec<TransactionEvent>) -> TransactionMeta {
+        TransactionMeta::V4(TransactionMetaV4 {
+            operations: operations
+                .into_iter()
+                .map(|events| OperationMetaV2 {
+                    events: events.try_into().unwrap(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap(),
+            events: events.try_into().unwrap(),
+            ..Default::default()
+        })
+    }
+
+    fn v3(events: Option<Vec<ContractEvent>>) -> TransactionMeta {
+        TransactionMeta::V3(TransactionMetaV3 {
+            soroban_meta: events.map(|events| SorobanTransactionMeta {
+                events: events.try_into().unwrap(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// A ledger whose transaction `i` has hash `[i + 1; 32]`.
+    fn ledger(metas: Vec<TransactionMeta>) -> LedgerCloseMeta {
+        LedgerCloseMeta::V1(LedgerCloseMetaV1 {
+            tx_processing: metas
+                .into_iter()
+                .enumerate()
+                .map(|(i, tx_apply_processing)| TransactionResultMeta {
+                    result: TransactionResultPair {
+                        transaction_hash: Hash([u8::try_from(i + 1).unwrap(); 32]),
+                        ..Default::default()
+                    },
+                    tx_apply_processing,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap(),
+            ..Default::default()
+        })
+    }
+
+    fn watched() -> Vec<String> {
+        vec![contract(1).to_string()]
+    }
+
+    /// `(event id, tx hash, data tag)` of every extracted event, in order.
+    fn extracted(meta: &LedgerCloseMeta, contracts: &[String]) -> Vec<(String, String, u32)> {
+        extract_events(meta, LEDGER, "2025-01-01T00:00:00Z", contracts)
+            .unwrap()
+            .into_iter()
+            .map(|raw| {
+                let payload: serde_json::Value = serde_json::from_str(&raw.xdr_payload).unwrap();
+                let value =
+                    ScVal::from_xdr_base64(payload["value"].as_str().unwrap(), Limits::none())
+                        .unwrap();
+                let ScVal::U32(tag) = value else {
+                    panic!("unexpected data {value:?}")
+                };
+                (raw.event_id, raw.tx_hash, tag)
+            })
+            .collect()
+    }
+
+    fn hash(tx: u8) -> String {
+        Hash([tx; 32]).to_string()
+    }
+
+    #[test]
+    fn v3_soroban_events_are_operation_zero_events() {
+        let meta = ledger(vec![
+            v3(None),
+            v3(Some(vec![
+                event(Some(contract(1)), 10),
+                event(Some(contract(1)), 11),
+            ])),
+        ]);
+        assert_eq!(
+            extracted(&meta, &watched()),
+            vec![
+                (event_id(LEDGER, 2, 0, 0), hash(2), 10),
+                (event_id(LEDGER, 2, 0, 1), hash(2), 11),
+            ]
+        );
+    }
+
+    #[test]
+    fn v3_without_soroban_meta_yields_no_events() {
+        let meta = ledger(vec![v3(None)]);
+        assert!(extracted(&meta, &watched()).is_empty());
+    }
+
+    #[test]
+    fn v4_operation_events_are_indexed_per_operation() {
+        let meta = ledger(vec![v4(
+            vec![
+                vec![event(Some(contract(1)), 1), event(Some(contract(1)), 2)],
+                vec![event(Some(contract(1)), 3)],
+            ],
+            vec![],
+        )]);
+        assert_eq!(
+            extracted(&meta, &watched()),
+            vec![
+                (event_id(LEDGER, 1, 0, 0), hash(1), 1),
+                (event_id(LEDGER, 1, 0, 1), hash(1), 2),
+                (event_id(LEDGER, 1, 1, 0), hash(1), 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn v4_transaction_events_use_the_rpc_stage_cursors() {
+        use TransactionEventStage::{AfterAllTxs, AfterTx, BeforeAllTxs};
+        let c = || Some(contract(1));
+        let meta = ledger(vec![
+            v4(
+                vec![vec![event(c(), 20)]],
+                vec![
+                    staged(AfterAllTxs, event(c(), 40)),
+                    staged(AfterTx, event(c(), 30)),
+                    staged(BeforeAllTxs, event(c(), 10)),
+                    staged(AfterTx, event(c(), 31)),
+                ],
+            ),
+            v4(
+                vec![vec![event(c(), 21)]],
+                vec![
+                    staged(BeforeAllTxs, event(c(), 11)),
+                    staged(AfterTx, event(c(), 32)),
+                    staged(AfterAllTxs, event(c(), 41)),
+                ],
+            ),
+        ]);
+        assert_eq!(
+            extracted(&meta, &watched()),
+            vec![
+                // Fee events before any transaction: ledger-wide index at (ledger, 0, 0).
+                (event_id(LEDGER, 0, 0, 0), hash(1), 10),
+                (event_id(LEDGER, 0, 0, 1), hash(2), 11),
+                // Transaction 1: operation events, then AfterTx events indexed per transaction.
+                (event_id(LEDGER, 1, 0, 0), hash(1), 20),
+                (event_id(LEDGER, 1, AFTER_TX_OP, 0), hash(1), 30),
+                (event_id(LEDGER, 1, AFTER_TX_OP, 1), hash(1), 31),
+                // Transaction 2.
+                (event_id(LEDGER, 2, 0, 0), hash(2), 21),
+                (event_id(LEDGER, 2, AFTER_TX_OP, 0), hash(2), 32),
+                // Refund events after all transactions: ledger-wide index.
+                (event_id(LEDGER, AFTER_ALL_TXS_TX, 0, 0), hash(1), 40),
+                (event_id(LEDGER, AFTER_ALL_TXS_TX, 0, 1), hash(2), 41),
+            ]
+        );
+    }
+
+    #[test]
+    fn stage_cursors_sort_in_rpc_order() {
+        let ids = [
+            event_id(LEDGER, 0, 0, 1),
+            event_id(LEDGER, 1, 0, 0),
+            event_id(LEDGER, 1, AFTER_TX_OP, 0),
+            event_id(LEDGER, 2, 0, 0),
+            event_id(LEDGER, AFTER_ALL_TXS_TX, 0, 0),
+            event_id(LEDGER + 1, 0, 0, 0),
+        ];
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    }
+
+    #[test]
+    fn unwatched_and_contractless_events_still_advance_indexes() {
+        use TransactionEventStage::{AfterAllTxs, AfterTx, BeforeAllTxs};
+        let meta = ledger(vec![
+            v4(
+                vec![vec![
+                    event(None, 1),
+                    event(Some(contract(2)), 2),
+                    event(Some(contract(1)), 3),
+                ]],
+                vec![
+                    staged(BeforeAllTxs, event(Some(contract(2)), 4)),
+                    staged(AfterTx, event(None, 5)),
+                    staged(AfterAllTxs, event(Some(contract(2)), 6)),
+                ],
+            ),
+            v4(
+                vec![],
+                vec![
+                    staged(BeforeAllTxs, event(Some(contract(1)), 7)),
+                    staged(AfterTx, event(Some(contract(1)), 8)),
+                    staged(AfterAllTxs, event(Some(contract(1)), 9)),
+                ],
+            ),
+        ]);
+        let mut events = extracted(&meta, &watched());
+        events.sort();
+        let mut expected = vec![
+            (event_id(LEDGER, 0, 0, 1), hash(2), 7),
+            (event_id(LEDGER, 1, 0, 2), hash(1), 3),
+            (event_id(LEDGER, 2, AFTER_TX_OP, 0), hash(2), 8),
+            (event_id(LEDGER, AFTER_ALL_TXS_TX, 0, 1), hash(2), 9),
+        ];
+        expected.sort();
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn pre_soroban_transactions_are_skipped() {
+        let meta = ledger(vec![
+            TransactionMeta::V2(Default::default()),
+            v4(vec![vec![event(Some(contract(1)), 1)]], vec![]),
+        ]);
+        assert_eq!(
+            extracted(&meta, &watched()),
+            vec![(event_id(LEDGER, 2, 0, 0), hash(2), 1)]
+        );
+    }
+
+    /// A ledger `sequence` with one transaction emitting one watched event tagged `sequence`.
+    fn ledger_with_event(sequence: u32) -> LedgerCloseMeta {
+        let mut meta = ledger(vec![v4(
+            vec![vec![event(Some(contract(1)), sequence)]],
+            vec![],
+        )]);
+        let LedgerCloseMeta::V1(m) = &mut meta else {
+            unreachable!()
+        };
+        m.ledger_header.header.ledger_seq = sequence;
+        meta
+    }
+
+    /// Records each stored batch as the data tags of its events.
+    #[derive(Default)]
+    struct RecordingSink(Vec<Vec<u32>>);
+
+    impl EventSink for RecordingSink {
+        async fn store(&mut self, events: &[RawEvent]) -> Result<u64> {
+            let tags = events
+                .iter()
+                .map(|raw| {
+                    let payload: serde_json::Value = serde_json::from_str(&raw.xdr_payload)?;
+                    let value = payload["value"].as_str().unwrap_or_default();
+                    match ScVal::from_xdr_base64(value, Limits::none())? {
+                        ScVal::U32(tag) => Ok(tag),
+                        other => Err(anyhow!("unexpected data {other:?}")),
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.0.push(tags);
+            Ok(events.len() as u64)
+        }
+    }
+
+    use crate::ingest::galexie::test_support::{write_metas, TempStore};
+
+    const PARTITION: &str = "FFFFFF3F--192-255";
+
+    fn write_ledgers(store: &TempStore, prefix: &str, ledgers: &[u32]) {
+        let name = match ledgers {
+            [one] => format!("{PARTITION}/{prefix}--{one}.xdr.zst"),
+            _ => format!(
+                "{PARTITION}/{prefix}--{}-{}.xdr.zst",
+                ledgers[0],
+                ledgers[ledgers.len() - 1]
+            ),
+        };
+        write_metas(
+            &store.0,
+            &name,
+            ledgers.iter().map(|l| ledger_with_event(*l)).collect(),
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_stores_one_batch_per_file_in_ledger_order() {
+        let store = TempStore::new("backfill-stream");
+        write_ledgers(&store, "FFFFFF3C", &[195, 196]);
+        write_ledgers(&store, "FFFFFF3E", &[193, 194]);
+        write_ledgers(&store, "FFFFFF3A", &[197]);
+
+        let mut sink = RecordingSink::default();
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            194,
+            196,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0, vec![vec![194], vec![195, 196]]);
+        assert_eq!(
+            summary,
+            Summary {
+                files: 2,
+                ledgers: 3,
+                events: 3,
+                stored: 3
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_keeps_earlier_files_when_a_later_one_fails() {
+        let store = TempStore::new("backfill-corrupt");
+        write_ledgers(&store, "FFFFFF3E", &[193, 194]);
+        let corrupt = store.0.join(PARTITION).join("FFFFFF3C--195-196.xdr.zst");
+        std::fs::write(&corrupt, b"not zstd").unwrap();
+
+        let mut sink = RecordingSink::default();
+        let error = backfill_range(
+            &GalexieStore::new(&store.0),
+            193,
+            196,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sink.0,
+            vec![vec![193, 194]],
+            "the first file is already stored"
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("resume with --from 195 --to 196"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_skips_ledgers_repeated_in_overlapping_files() {
+        let store = TempStore::new("backfill-overlap");
+        write_ledgers(&store, "FFFFFF3F", &[192, 193, 194]);
+        write_ledgers(&store, "FFFFFF3E", &[193, 194, 195]);
+        write_ledgers(&store, "FFFFFF37", &[200]);
+
+        let mut sink = RecordingSink::default();
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            192,
+            201,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0, vec![vec![192, 193, 194], vec![195], vec![200]]);
+        assert_eq!(summary.ledgers, 5);
+    }
+
+    /// Backfill ids, hashes, contracts, topics and data for a real testnet
+    /// ledger equal the RPC `getEvents` response for that ledger (#141).
+    #[test]
+    fn testnet_ledger_event_ids_match_get_events() {
+        let ledger: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/backfill/testnet-ledger-6321027/getLedgers-entry.json"
+        ))
+        .unwrap();
+        let rpc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/backfill/testnet-ledger-6321027/getEvents.json"
+        ))
+        .unwrap();
+        let sequence = u32::try_from(ledger["sequence"].as_u64().unwrap()).unwrap();
+        let meta = LedgerCloseMeta::from_xdr_base64(
+            ledger["metadataXdr"].as_str().unwrap(),
+            Limits::none(),
+        )
+        .unwrap();
+        let rpc_events = rpc["events"].as_array().unwrap();
+
+        // Every contract with an event in the ledger is watched.
+        let mut contracts: Vec<String> = rpc_events
+            .iter()
+            .map(|e| e["contractId"].as_str().unwrap().to_string())
+            .collect();
+        contracts.sort();
+        contracts.dedup();
+
+        let closed_at = ledger_closed_at(&meta).unwrap();
+        let extracted: Vec<serde_json::Value> =
+            extract_events(&meta, sequence, &closed_at, &contracts)
+                .unwrap()
+                .into_iter()
+                .map(|raw| {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&raw.xdr_payload).unwrap();
+                    serde_json::json!({
+                        "id": raw.event_id,
+                        "ledger": raw.ledger_seq,
+                        "ledgerClosedAt": raw.ledger_closed_at,
+                        "txHash": raw.tx_hash,
+                        "contractId": raw.contract_id,
+                        "topic": payload["topic"],
+                        "value": payload["value"],
+                    })
+                })
+                .collect();
+        let expected: Vec<serde_json::Value> = rpc_events
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "id": e["id"],
+                    "ledger": e["ledger"],
+                    "ledgerClosedAt": e["ledgerClosedAt"],
+                    "txHash": e["txHash"],
+                    "contractId": e["contractId"],
+                    "topic": e["topic"],
+                    "value": e["value"],
+                })
+            })
+            .collect();
+
+        assert_eq!(expected.len(), 18);
+        assert_eq!(extracted, expected);
     }
 
     #[test]

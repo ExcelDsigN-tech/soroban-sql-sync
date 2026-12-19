@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiRequestError, apiBaseUrl, fetchHealth } from './api';
+import { ApiRequestError, apiBaseUrl, configuredContracts, fetchEvents, fetchHealth } from './api';
 
 function respond(status: number, body: unknown) {
   return vi.fn().mockResolvedValue(
@@ -81,5 +81,28 @@ describe('fetchHealth', () => {
   it('rejects a body that is not a health response', async () => {
     vi.stubGlobal('fetch', respond(200, '<!doctype html><html></html>'));
     await expect(fetchHealth()).rejects.toBeInstanceOf(ApiRequestError);
+  });
+});
+
+describe('events client (#109)', () => {
+  const A = `C${'A'.repeat(55)}`;
+  it('configuredContracts parses VITE_CONTRACT_IDS, drops invalid and duplicate ids', () => {
+    expect(configuredContracts({ VITE_CONTRACT_IDS: `${A}, nope ${A.toLowerCase()}` } as ImportMetaEnv)).toEqual([A]);
+    expect(configuredContracts({} as ImportMetaEnv)).toEqual([]);
+  });
+  it('fetchEvents sends page and page_size and validates the response', async () => {
+    const body = { contract_id: A, total: 1, page: 2, page_size: 25, events: [{ id: 1, ledger_seq: 5, tx_hash: 'h', contract_id: A, event_type: null, topics: null, data: null, created_at: 't' }] };
+    const fetchMock = respond(200, body);
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await fetchEvents(A, 2, 25)).toEqual(body);
+    expect(fetchMock).toHaveBeenCalledWith(`/api/events/${A}?page=2&page_size=25`, expect.any(Object));
+  });
+  it('fetchEvents rejects a response in the wrong shape', async () => {
+    vi.stubGlobal('fetch', respond(200, { events: 'nope' }));
+    await expect(fetchEvents(A, 1, 50)).rejects.toThrow(ApiRequestError);
+  });
+  it('fetchEvents surfaces the API error message', async () => {
+    vi.stubGlobal('fetch', respond(400, { error: 'page_size must be between 1 and 500', code: 'bad_request' }));
+    await expect(fetchEvents(A, 1, 999)).rejects.toThrow('page_size must be between 1 and 500');
   });
 });
