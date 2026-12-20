@@ -77,6 +77,55 @@ impl EventRepository {
         Ok(count)
     }
 
+    /// Returns the total number of matching events and one page of them from
+    /// a single snapshot.
+    ///
+    /// Both reads run in one read-only `REPEATABLE READ` transaction, so events
+    /// stored by the listener between the two statements cannot make `total`
+    /// disagree with the page.
+    pub async fn events_page_by_contract_filtered(
+        &self,
+        contract_id: &str,
+        filters: &EventFilters,
+    ) -> Result<(i64, Vec<ContractEvent>)> {
+        let mut tx = self.pool.begin().await?;
+        // Must be the first statement of the transaction.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+
+        let mut count_query = QueryBuilder::<Postgres>::new(
+            "SELECT COUNT(*) FROM contract_events WHERE contract_id = ",
+        );
+        count_query.push_bind(contract_id);
+        push_event_filters(&mut count_query, filters);
+        let total = count_query
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *tx)
+            .await?;
+
+        let mut page_query = QueryBuilder::<Postgres>::new(
+            r#"SELECT id, ledger_seq, tx_hash, contract_id, event_type,
+                      topics, data, created_at
+               FROM contract_events
+               WHERE contract_id = "#,
+        );
+        page_query.push_bind(contract_id);
+        push_event_filters(&mut page_query, filters);
+        page_query
+            .push(" ORDER BY ledger_seq DESC, id DESC LIMIT ")
+            .push_bind(filters.limit)
+            .push(" OFFSET ")
+            .push_bind(filters.offset);
+        let events = page_query
+            .build_query_as::<ContractEvent>()
+            .fetch_all(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok((total, events))
+    }
+
     pub async fn get_latest_ledger(&self) -> Result<Option<i64>> {
         let row: Option<i64> = sqlx::query_scalar("SELECT MAX(sequence) FROM ledgers")
             .fetch_one(&self.pool)
@@ -684,6 +733,39 @@ mod tests {
             .unwrap();
         assert_eq!(c1, 5);
         assert_eq!(c2, 8);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn events_page_returns_total_and_page_together(pool: PgPool) {
+        seed_events(&pool, "CPAGE1", 950, 7).await;
+        seed_events(&pool, "CPAGE2", 950, 3).await;
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            limit: 5,
+            offset: 5,
+            ..Default::default()
+        };
+
+        let (total, events) = repo
+            .events_page_by_contract_filtered("CPAGE1", &filters)
+            .await
+            .unwrap();
+
+        // Total counts every match; the page holds only the remainder.
+        assert_eq!(total, 7);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.contract_id == "CPAGE1"));
+
+        let expected = repo
+            .get_events_by_contract_filtered("CPAGE1", &filters)
+            .await
+            .unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.id).collect::<Vec<_>>(),
+            expected.iter().map(|e| e.id).collect::<Vec<_>>()
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]
