@@ -51,7 +51,9 @@ One row per Soroban contract event.
 | `data` | `JSONB` | Decoded event value; for `decode_error` rows, the error and the raw payload |
 | `created_at` | `TIMESTAMPTZ` | Row insert time |
 
-Indexes: `contract_id`, `ledger_seq`, `created_at`, `event_type`, `event_id` (unique)
+Indexes: `contract_id`, `(contract_id, ledger_seq DESC, id DESC)`, `ledger_seq`, `created_at`, `event_type`, `event_id` (unique)
+
+Both indexes that start with `contract_id` are in use: the composite one for pages and ledger ranges, the smaller one for counts. See the [query plans](../docs/events-index-plans.md) before dropping either.
 
 ### `transaction_meta`
 Metadata for transactions that contain contract events.

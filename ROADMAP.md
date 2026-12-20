@@ -75,7 +75,7 @@ Goal: make indexed data easy to read.
 - [ ] Tests for the config error paths ([#43](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/43))
 - [x] Server-appropriate release build profile ([#35](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/35))
 - [ ] Load testing with many contracts ([#161](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/161))
-- [ ] Composite index for the events-by-contract query ([#129](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/129))
+- [x] Composite index for the events-by-contract query ([#129](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/129))
 - [x] Poll interval, batch size and pool size from the environment ([#132](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/132))
 - [x] Publish the Docker image to GHCR on release tags ([#134](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/134))
 - [x] Check dependencies for security advisories in CI ([#135](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/135))

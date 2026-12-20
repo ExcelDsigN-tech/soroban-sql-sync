@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI builds the sample contract with `stellar contract build`, and runs check, clippy and test across the whole workspace (#68).
 - Dashboard events table: pick a contract (suggestions from `VITE_CONTRACT_IDS`), page through its events and choose the page size, with loading, empty and error states (#109).
 - Backfill extracts protocol 23 transaction-level events (fee and refund events staged `BeforeAllTxs`, `AfterTx` and `AfterAllTxs`) with stellar-rpc's stage cursors, so their ids match `getEvents` (#143).
+- Query plans for `GET /events` before and after the composite index, with the decision to keep `idx_contract_events_contract_id` (#209).
 - `redecode` command that decodes stored `decode_error` rows again with the current decoder (#213).
 - `GET /events` answers `503` with `code: "timeout"` when the database does not answer within `EVENTS_QUERY_TIMEOUT_MS` (#210).
 - Tests for backfill extraction from `TransactionMeta` V3 (#142), and a committed testnet ledger fixture whose extracted events must equal the RPC `getEvents` response (#141).
