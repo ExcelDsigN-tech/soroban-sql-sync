@@ -24,13 +24,20 @@ impl GalexieStore {
     /// The store's ledger files that overlap the inclusive range, ordered by
     /// first ledger. Only file names are read; nothing is decompressed.
     pub fn files_in_range(&self, from: u32, to: u32) -> Result<Vec<LedgerFile>> {
+        self.iter_files_in_range(from, to)?.collect()
+    }
+
+    /// Visits overlapping files in ledger order without collecting them first.
+    pub fn iter_files_in_range(&self, from: u32, to: u32) -> Result<FilesInRange> {
         if from > to {
             return Err(anyhow!("from ledger must not exceed to ledger"));
         }
-        let mut files = Vec::new();
-        collect_files(&self.root, from, to, &mut files)?;
-        files.sort_by(|a, b| (a.from, a.to, &a.path).cmp(&(b.from, b.to, &b.path)));
-        Ok(files)
+        Ok(FilesInRange {
+            root: self.root.clone(),
+            from,
+            to,
+            last: None,
+        })
     }
 
     /// Reads all ledgers in the inclusive range, ordered by ledger sequence.
@@ -75,28 +82,83 @@ pub fn read_file(file: &LedgerFile, from: u32, to: u32) -> Result<Vec<(u32, Ledg
     Ok(ledgers)
 }
 
-fn collect_files(root: &Path, from: u32, to: u32, output: &mut Vec<LedgerFile>) -> Result<()> {
+/// Iterator over overlapping Galexie files in ledger order. Each step walks
+/// the store for the next file, so the overlapping set is never held in memory.
+pub struct FilesInRange {
+    root: PathBuf,
+    from: u32,
+    to: u32,
+    last: Option<(u32, u32, PathBuf)>,
+}
+
+impl Iterator for FilesInRange {
+    type Item = Result<LedgerFile>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match next_file_after(&self.root, self.from, self.to, self.last.as_ref()) {
+            Ok(Some(file)) => {
+                self.last = Some((file.from, file.to, file.path.clone()));
+                Some(Ok(file))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+}
+
+fn next_file_after(
+    root: &Path,
+    from: u32,
+    to: u32,
+    last: Option<&(u32, u32, PathBuf)>,
+) -> Result<Option<LedgerFile>> {
+    let mut best: Option<LedgerFile> = None;
+    consider_files(root, from, to, last, last.is_none(), &mut best)?;
+    Ok(best)
+}
+
+fn consider_files(
+    root: &Path,
+    from: u32,
+    to: u32,
+    last: Option<&(u32, u32, PathBuf)>,
+    warn_invalid_names: bool,
+    best: &mut Option<LedgerFile>,
+) -> Result<()> {
     for entry in
         fs::read_dir(root).with_context(|| format!("read Galexie store {}", root.display()))?
     {
         let path = entry?.path();
         if path.is_dir() {
-            collect_files(&path, from, to, output)?;
+            consider_files(&path, from, to, last, warn_invalid_names, best)?;
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
             let Some((file_from, file_to)) = file_range(&path) else {
-                tracing::warn!(
-                    path = %path.display(),
-                    "skipping .zst file whose name is not a SEP-54 ledger file name \
-                     (<hex>--<ledger>.xdr.zst or <hex>--<start>-<end>.xdr.zst)"
-                );
+                if warn_invalid_names {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "skipping .zst file whose name is not a SEP-54 ledger file name \
+                         (<hex>--<ledger>.xdr.zst or <hex>--<start>-<end>.xdr.zst)"
+                    );
+                }
                 continue;
             };
-            if file_to >= from && file_from <= to {
-                output.push(LedgerFile {
-                    path,
-                    from: file_from,
-                    to: file_to,
-                });
+            if file_to < from || file_from > to {
+                continue;
+            }
+            let candidate = LedgerFile {
+                path,
+                from: file_from,
+                to: file_to,
+            };
+            let key = (candidate.from, candidate.to, &candidate.path);
+            if last.is_some_and(|previous| key <= (previous.0, previous.1, &previous.2)) {
+                continue;
+            }
+            let better = best
+                .as_ref()
+                .is_none_or(|current| key < (current.from, current.to, &current.path));
+            if better {
+                *best = Some(candidate);
             }
         }
     }

@@ -357,14 +357,15 @@ async fn backfill_range<S: EventSink>(
     contracts: &[String],
     sink: &mut S,
 ) -> Result<Summary> {
-    let files = store.files_in_range(from, to)?;
+    let files = store.iter_files_in_range(from, to)?;
     let mut summary = Summary::default();
     // The next ledger to store. u64 so `to + 1` cannot overflow at u32::MAX.
     let mut next_expected = u64::from(from);
     // Every ledger before this one has been stored (or is missing from the store).
     let mut resume_from = next_expected;
 
-    for (number, file) in files.iter().enumerate() {
+    for (number, file) in files.enumerate() {
+        let file = file?;
         let resume = |resume_from: u64| {
             format!(
                 "backfill stopped at {}; ledgers before {resume_from} are stored, \
@@ -372,7 +373,7 @@ async fn backfill_range<S: EventSink>(
                 file.path.display()
             )
         };
-        let ledgers = read_file(file, from, to).with_context(|| resume(resume_from))?;
+        let ledgers = read_file(&file, from, to).with_context(|| resume(resume_from))?;
 
         let mut events = Vec::new();
         let mut ledger_count = 0u64;
@@ -403,7 +404,6 @@ async fn backfill_range<S: EventSink>(
         summary.stored += stored;
         tracing::info!(
             file = number + 1,
-            files = files.len(),
             path = %file.path.display(),
             ledgers = ledger_count,
             events = events.len(),
