@@ -60,6 +60,7 @@ run_dashboard() {
   step dashboard "npm ci"; npm ci
   step dashboard "npm run typecheck"; npm run typecheck
   step dashboard "npm test"; npm test
+  step dashboard "npm run build"; npm run build
 }
 
 run_migrate() {
