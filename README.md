@@ -374,7 +374,7 @@ contracts/
 migrations/      SQL migrations
 Dockerfile, docker-compose.yml
                  container image and local setup with PostgreSQL
-docs/            event schema spec (event-schema.md)
+docs/            event schema spec (event-schema.md), API description, query plans
 fixtures/        sample event fixtures
 scripts/         ci-local.sh, runs the CI checks locally
 ```
