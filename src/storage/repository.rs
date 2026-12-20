@@ -708,4 +708,60 @@ mod tests {
         let age = repo.checkpoint_age().await.unwrap().unwrap();
         assert!(age >= Duration::from_secs(600), "{age:?}");
     }
+
+    /// `created_at` stays `TIMESTAMPTZ`, and its JSON text stays what the API
+    /// returned when the rows were read with chrono.
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn created_at_is_timestamptz_and_serializes_as_before(pool: PgPool) {
+        sqlx::query("INSERT INTO ledgers (sequence, timestamp) VALUES (1, NOW())")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cases = [
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+            ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.500Z"),
+            (
+                "2026-01-01T05:30:00.1234+05:30",
+                "2026-01-01T00:00:00.123400Z",
+            ),
+            ("2026-01-01T00:00:00.000001Z", "2026-01-01T00:00:00.000001Z"),
+        ];
+        for (created_at, _) in cases {
+            sqlx::query(
+                "INSERT INTO contract_events (event_id, ledger_seq, tx_hash, contract_id, created_at)
+                 VALUES ($1, 1, 'tx', 'CTIME', $1::timestamptz)",
+            )
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let column_types: Vec<String> = sqlx::query_scalar(
+            "SELECT data_type FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND (table_name, column_name) IN
+                   (('contract_events', 'created_at'), ('ledgers', 'timestamp'))",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(column_types, ["timestamp with time zone"; 2]);
+
+        let filters = EventFilters {
+            limit: 10,
+            ..Default::default()
+        };
+        let events = EventRepository::new(pool)
+            .get_events_by_contract_filtered("CTIME", &filters)
+            .await
+            .unwrap();
+        let returned: Vec<Value> = events
+            .iter()
+            .rev() // newest first, so reversed is insertion order
+            .map(|event| serde_json::to_value(event).unwrap()["created_at"].clone())
+            .collect();
+        assert_eq!(returned, cases.map(|(_, expected)| expected));
+    }
 }
