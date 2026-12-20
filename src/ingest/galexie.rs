@@ -19,6 +19,7 @@ impl GalexieStore {
 
     /// The store's ledger files that overlap the inclusive range, ordered by
     /// first ledger. Only file names are read; nothing is decompressed.
+    #[cfg(test)]
     pub fn files_in_range(&self, from: u32, to: u32) -> Result<Vec<LedgerFile>> {
         self.iter_files_in_range(from, to)?.collect()
     }

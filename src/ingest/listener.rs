@@ -258,7 +258,11 @@ impl EventListener {
         self
     }
 
-    #[cfg(test)]
+    pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
+        self.poll_interval = poll_interval;
+        self
+    }
+
     pub fn with_batch_limit(mut self, batch_limit: usize) -> Self {
         self.batch_limit = batch_limit.max(1);
         self
@@ -1024,6 +1028,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored, 15);
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_logs_one_warning_with_attempt_backoff_and_error_chain() {
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+            type Writer = LogBuffer;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut config = sample_config();
+        config.soroban_rpc_url = "http://127.0.0.1:1".to_string();
+        let listener = EventListener::new(config);
+        let shutdown = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        tokio::time::timeout(Duration::from_secs(2), listener.run(shutdown))
+            .await
+            .expect("listener should stop when shutdown completes")
+            .unwrap();
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let failures: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Transient Soroban RPC poll failure"))
+            .collect();
+        assert_eq!(failures.len(), 1, "expected one failure log, got:\n{logs}");
+        assert!(failures[0].contains("attempt=1"), "{logs}");
+        assert!(failures[0].contains("backoff_ms=1000"), "{logs}");
+        assert!(failures[0].contains("error="), "{logs}");
     }
 
     #[tokio::test]
