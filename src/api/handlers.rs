@@ -102,11 +102,21 @@ impl EventStore for EventRepository {
 pub struct ApiState {
     store: Arc<dyn EventStore>,
     listener: ListenerStatus,
+    /// How long one `/events` request may wait for the database in total.
+    events_query_timeout: Duration,
 }
 
 impl ApiState {
-    pub fn new(store: Arc<dyn EventStore>, listener: ListenerStatus) -> Self {
-        Self { store, listener }
+    pub fn new(
+        store: Arc<dyn EventStore>,
+        listener: ListenerStatus,
+        events_query_timeout: Duration,
+    ) -> Self {
+        Self {
+            store,
+            listener,
+            events_query_timeout,
+        }
     }
 }
 
@@ -114,14 +124,21 @@ pub fn create_router(
     pool: PgPool,
     listener: ListenerStatus,
     cors_origins: &[HeaderValue],
+    events_query_timeout: Duration,
 ) -> Router {
-    create_router_with_store(Arc::new(EventRepository::new(pool)), listener, cors_origins)
+    create_router_with_store(
+        Arc::new(EventRepository::new(pool)),
+        listener,
+        cors_origins,
+        events_query_timeout,
+    )
 }
 
 pub fn create_router_with_store(
     store: Arc<dyn EventStore>,
     listener: ListenerStatus,
     cors_origins: &[HeaderValue],
+    events_query_timeout: Duration,
 ) -> Router {
     let router = Router::new()
         .route("/health", get(health))
@@ -134,7 +151,7 @@ pub fn create_router_with_store(
         // carries the header like any other response.
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(middleware::from_fn(correlation_id_middleware))
-        .with_state(ApiState::new(store, listener));
+        .with_state(ApiState::new(store, listener, events_query_timeout));
 
     // Outermost, so error responses are readable by the browser client too.
     if cors_origins.is_empty() {
@@ -273,16 +290,21 @@ async fn events_by_contract(
     }
 
     let (filters, page, page_size) = query.into_filters()?;
-    let total = state
-        .store
-        .count_events_by_contract(contract_id, &filters)
+    // One deadline for both queries, so the setting is the longest a client waits.
+    let queries = async {
+        let total = state
+            .store
+            .count_events_by_contract(contract_id, &filters)
+            .await?;
+        let events = state
+            .store
+            .events_by_contract(contract_id, &filters)
+            .await?;
+        anyhow::Ok((total, events))
+    };
+    let (total, events) = tokio::time::timeout(state.events_query_timeout, queries)
         .await
-        .map_err(ApiError::Internal)?;
-    let events = state
-        .store
-        .events_by_contract(contract_id, &filters)
-        .await
-        .map_err(ApiError::Internal)?;
+        .map_err(|_| ApiError::Timeout(state.events_query_timeout))??;
 
     Ok(Json(EventListResponse {
         contract_id: contract_id.to_string(),
@@ -433,6 +455,18 @@ mod tests {
     /// `FakeStore` panics when asked for this contract's events.
     const PANICKING_CONTRACT: &str = "contract-panics";
 
+    /// `FakeStore` never answers the count query for this contract.
+    const HANGING_COUNT_CONTRACT: &str = "contract-count-hangs";
+
+    /// `FakeStore` answers the count for this contract, but never the page.
+    const HANGING_PAGE_CONTRACT: &str = "contract-page-hangs";
+
+    /// `FakeStore` takes `SLOW_QUERY` for each of the two queries on this contract.
+    const SLOW_CONTRACT: &str = "contract-slow";
+    const SLOW_QUERY: Duration = Duration::from_secs(2);
+
+    const EVENTS_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// How `FakeStore` answers the health check.
     #[derive(Clone, Copy)]
     enum Database {
@@ -472,6 +506,11 @@ mod tests {
             contract_id: &str,
             filters: &EventFilters,
         ) -> Result<Vec<ContractEvent>> {
+            match contract_id {
+                HANGING_PAGE_CONTRACT => std::future::pending().await,
+                SLOW_CONTRACT => tokio::time::sleep(SLOW_QUERY).await,
+                _ => {}
+            }
             Ok(self
                 .filtered_events(contract_id, filters)
                 .into_iter()
@@ -486,6 +525,11 @@ mod tests {
             filters: &EventFilters,
         ) -> Result<i64> {
             assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
+            match contract_id {
+                HANGING_COUNT_CONTRACT => std::future::pending().await,
+                SLOW_CONTRACT => tokio::time::sleep(SLOW_QUERY).await,
+                _ => {}
+            }
             Ok(self.filtered_events(contract_id, filters).len() as i64)
         }
     }
@@ -530,6 +574,14 @@ mod tests {
     }
 
     fn test_router_with_cors(events: Vec<ContractEvent>, cors_origins: &[HeaderValue]) -> Router {
+        test_router_with(events, cors_origins, EVENTS_QUERY_TIMEOUT)
+    }
+
+    fn test_router_with(
+        events: Vec<ContractEvent>,
+        cors_origins: &[HeaderValue],
+        events_query_timeout: Duration,
+    ) -> Router {
         create_router_with_store(
             Arc::new(FakeStore {
                 database: Database::Up,
@@ -539,6 +591,7 @@ mod tests {
             }),
             ListenerStatus::default(),
             cors_origins,
+            events_query_timeout,
         )
     }
 
@@ -655,7 +708,7 @@ mod tests {
             latest_ledger: Some(1_001),
             events: Arc::default(),
         };
-        let router = create_router_with_store(Arc::new(store), listener, &[]);
+        let router = create_router_with_store(Arc::new(store), listener, &[], EVENTS_QUERY_TIMEOUT);
         (router, running)
     }
 
@@ -773,6 +826,61 @@ mod tests {
         assert_eq!(body["error"], "An internal server error occurred");
 
         let response = get("/events/contract-a".to_string()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Requests `/events/{contract_id}` and measures it on the paused clock.
+    async fn timed_get_events(
+        contract_id: &str,
+        events_query_timeout: Duration,
+    ) -> (Response, Duration) {
+        let request = Request::builder()
+            .uri(format!("/events/{contract_id}"))
+            .body(Body::empty())
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let response = test_router_with(vec![], &[], events_query_timeout)
+            .oneshot(request)
+            .await
+            .unwrap();
+        (response, started.elapsed())
+    }
+
+    async fn assert_timed_out(response: Response) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key("x-correlation-id"));
+        assert_eq!(
+            json_body(response).await,
+            serde_json::json!({
+                "error": "The query took too long; narrow the filters or try again later",
+                "code": "timeout",
+            })
+        );
+    }
+
+    // Paused time skips the timeout instead of waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn events_route_returns_503_timeout_when_the_store_never_answers() {
+        let timeout = Duration::from_millis(750);
+        for contract_id in [HANGING_COUNT_CONTRACT, HANGING_PAGE_CONTRACT] {
+            let (response, elapsed) = timed_get_events(contract_id, timeout).await;
+            assert!(elapsed >= timeout, "{contract_id}: {elapsed:?}");
+            // tokio timers have millisecond granularity
+            assert!(
+                elapsed <= timeout + Duration::from_millis(2),
+                "{contract_id}: {elapsed:?}"
+            );
+            assert_timed_out(response).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_events_timeout_covers_both_queries_together() {
+        // Each query alone is under the limit, the two together are not.
+        let (response, _) = timed_get_events(SLOW_CONTRACT, SLOW_QUERY * 3 / 2).await;
+        assert_timed_out(response).await;
+
+        let (response, _) = timed_get_events(SLOW_CONTRACT, SLOW_QUERY * 3).await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 

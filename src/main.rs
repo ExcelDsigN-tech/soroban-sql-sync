@@ -76,6 +76,7 @@ async fn main() -> Result<()> {
         db_pool.clone(),
         listener_status.clone(),
         &config.cors_allowed_origins,
+        config.events_query_timeout,
     );
     let tcp = TcpListener::bind(config.api_addr).await?;
     info!("REST API listening on http://{}", config.api_addr);
