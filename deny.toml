@@ -4,6 +4,4 @@
 # Known vulnerabilities, unmaintained and unsound crates fail the check.
 # An ignored advisory needs an `{ id = "RUSTSEC-...", reason = "..." }` entry
 # that says why it does not apply here and when to revisit it.
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no safe upgrade; replacing it is tracked in #149" },
-]
+ignore = []
