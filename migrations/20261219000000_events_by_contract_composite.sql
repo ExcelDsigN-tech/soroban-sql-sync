@@ -5,10 +5,10 @@
 -- sorts them in memory by ledger_seq. On a hot contract that sort
 -- becomes the dominant cost.
 --
--- A composite index on (contract_id, ledger_seq DESC) lets the plan
--- satisfy both the predicate and the ORDER BY with a single B-tree
--- range scan: positioning at the contract, then walking the leaf
--- pages in order and stopping at LIMIT.
+-- A composite index on (contract_id, ledger_seq DESC, id DESC) lets the
+-- plan satisfy the predicate and the full ORDER BY with a single B-tree
+-- range scan: positioning at the contract, then walking the leaf pages
+-- in order and stopping at LIMIT.
 --
 -- The single-column idx_contract_events_contract_id is left in
 -- place: it still answers "all rows for contract X" without the
@@ -17,4 +17,4 @@
 -- pg_stat_user_indexes confirms no scans use it.
 
 CREATE INDEX IF NOT EXISTS idx_contract_events_contract_id_ledger_seq
-    ON contract_events (contract_id, ledger_seq DESC);
+    ON contract_events (contract_id, ledger_seq DESC, id DESC);
