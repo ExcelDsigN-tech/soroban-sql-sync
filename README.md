@@ -183,6 +183,8 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 
 A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. Each contract ID must be a `C...` strkey, or start-up fails with a message that names the bad value. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
 
+Soroban RPC allows at most five contract IDs in each `getEvents` filter. The listener automatically splits larger `CONTRACT_IDS` lists into multiple requests and merges their results while paging with a shared event cursor.
+
 `RUST_LOG` is active. When it is unset, logs default to the `info` level.
 
 ### Checks

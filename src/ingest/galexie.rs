@@ -154,9 +154,9 @@ fn consider_files(
             if last.is_some_and(|previous| key <= (previous.0, previous.1, &previous.2)) {
                 continue;
             }
-            let better = best.as_ref().is_none_or(|current| {
-                key < (current.from, current.to, &current.path)
-            });
+            let better = best
+                .as_ref()
+                .is_none_or(|current| key < (current.from, current.to, &current.path));
             if better {
                 *best = Some(candidate);
             }

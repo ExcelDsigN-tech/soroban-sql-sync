@@ -39,7 +39,7 @@ export function App() {
           <HealthWidget state={state} onRefresh={refresh} />
         </div>
         <div className="md:col-span-2">
-          <EventsTable />
+          <EventsTable refreshIntervalMs={refreshSeconds * 1000} />
         </div>
       </main>
     </div>

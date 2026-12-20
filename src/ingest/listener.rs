@@ -358,25 +358,57 @@ impl EventListener {
             }
         };
 
-        let response = source
-            .events(
-                start.clone().into(),
-                &self.config.contract_ids,
-                self.batch_limit,
-            )
-            .await
-            .inspect_err(|_| METRICS.rpc_error())?;
-        METRICS.set_rpc_latest_ledger(u64::from(response.latest_ledger));
+        let mut responses = Vec::new();
+        for contract_ids in self.config.contract_ids.chunks(5) {
+            let response = source
+                .events(start.clone().into(), contract_ids, self.batch_limit)
+                .await
+                .inspect_err(|_| METRICS.rpc_error())?;
+            responses.push(response);
+        }
 
-        let page_full = response.events.len() >= self.batch_limit;
-        let highest_event_ledger = response.events.iter().map(|e| e.ledger).max();
+        let latest_ledger = responses
+            .iter()
+            .map(|response| response.latest_ledger)
+            .max()
+            .ok_or_else(|| anyhow::anyhow!("no contract ID filters configured for getEvents"))?;
+        METRICS.set_rpc_latest_ledger(u64::from(latest_ledger));
+
+        // All filters use the same starting cursor; merge their ordered results
+        // before advancing the shared checkpoint.
+        let mut events: Vec<Event> = responses
+            .iter()
+            .flat_map(|response| response.events.iter().cloned())
+            .collect();
+        events.sort_by(|a, b| a.id.cmp(&b.id));
+        events.dedup_by(|a, b| a.id == b.id);
+        let page_full = events.len() >= self.batch_limit
+            || responses
+                .iter()
+                .any(|response| response.events.len() >= self.batch_limit);
+        events.truncate(self.batch_limit);
+
+        let cursor = if page_full {
+            events
+                .last()
+                .map(|event| event.id.clone())
+                .ok_or_else(|| anyhow::anyhow!("full getEvents page contained no events"))?
+        } else {
+            responses
+                .iter()
+                .map(|response| response.cursor.as_str())
+                .max()
+                .ok_or_else(|| anyhow::anyhow!("getEvents returned no contract responses"))?
+                .to_string()
+        };
+        let highest_event_ledger = events.iter().map(|e| e.ledger).max();
         // The ledger the new cursor points into. On a full page that is the
         // last event's ledger, which may be only partly read; otherwise the
         // RPC has scanned up to it.
-        let reached = cursor_ledger(&response.cursor).or(if page_full {
+        let reached = cursor_ledger(&cursor).or(if page_full {
             highest_event_ledger
         } else {
-            Some(response.latest_ledger)
+            Some(latest_ledger)
         });
         let previous = state.checkpoint.as_ref().map(|cp| cp.last_ledger);
         let start_ledger = match start {
@@ -387,13 +419,13 @@ impl EventListener {
             .into_iter()
             .flatten()
             .max()
-            .unwrap_or(response.latest_ledger);
+            .unwrap_or(latest_ledger);
         let checkpoint = SyncCheckpoint {
             last_ledger,
-            cursor: Some(response.cursor),
+            cursor: Some(cursor),
         };
 
-        let raw_events = self.filter_watched_events(response.events);
+        let raw_events = self.filter_watched_events(events);
         // The batch and the new checkpoint are written in one transaction. If
         // it fails, the checkpoint stays where it was and the page is fetched
         // again; events already stored are skipped.
@@ -520,11 +552,15 @@ mod tests {
     }
 
     fn event(ledger: u32, tx: u64, index: u32) -> Event {
+        event_for_contract(ledger, tx, index, CONTRACT)
+    }
+
+    fn event_for_contract(ledger: u32, tx: u64, index: u32, contract_id: &str) -> Event {
         Event {
             event_type: "contract".to_string(),
             ledger,
             ledger_closed_at: "2026-04-17T00:00:00Z".to_string(),
-            contract_id: CONTRACT.to_string(),
+            contract_id: contract_id.to_string(),
             id: event_id(ledger, tx, index),
             operation_index: Some(0),
             transaction_index: Some(0),
@@ -550,6 +586,7 @@ mod tests {
         events: Mutex<Vec<Event>>,
         window: Mutex<RetentionWindow>,
         requests: Mutex<Vec<StartPosition>>,
+        contract_id_requests: Mutex<Vec<Vec<String>>>,
     }
 
     impl MockRpc {
@@ -559,11 +596,16 @@ mod tests {
                 events: Mutex::new(events),
                 window: Mutex::new(RetentionWindow { oldest, latest }),
                 requests: Mutex::new(Vec::new()),
+                contract_id_requests: Mutex::new(Vec::new()),
             }
         }
 
         fn requests(&self) -> Vec<StartPosition> {
             self.requests.lock().unwrap().clone()
+        }
+
+        fn contract_id_requests(&self) -> Vec<Vec<String>> {
+            self.contract_id_requests.lock().unwrap().clone()
         }
     }
 
@@ -576,11 +618,17 @@ mod tests {
         async fn events(
             &self,
             start: EventStart,
-            _contract_ids: &[String],
+            contract_ids: &[String],
             limit: usize,
         ) -> Result<GetEventsResponse> {
             let window = *self.window.lock().unwrap();
             let all = self.events.lock().unwrap().clone();
+            self.contract_id_requests
+                .lock()
+                .unwrap()
+                .push(contract_ids.to_vec());
+            let requested_contracts: std::collections::HashSet<&str> =
+                contract_ids.iter().map(String::as_str).collect();
             let after: Vec<Event> = match &start {
                 EventStart::Ledger(ledger) => {
                     self.requests
@@ -594,14 +642,23 @@ mod tests {
                             window.latest
                         );
                     }
-                    all.into_iter().filter(|e| e.ledger >= *ledger).collect()
+                    all.into_iter()
+                        .filter(|e| {
+                            e.ledger >= *ledger
+                                && requested_contracts.contains(e.contract_id.as_str())
+                        })
+                        .collect()
                 }
                 EventStart::Cursor(cursor) => {
                     self.requests
                         .lock()
                         .unwrap()
                         .push(StartPosition::Cursor(cursor.clone()));
-                    all.into_iter().filter(|e| &e.id > cursor).collect()
+                    all.into_iter()
+                        .filter(|e| {
+                            &e.id > cursor && requested_contracts.contains(e.contract_id.as_str())
+                        })
+                        .collect()
                 }
                 EventStart::LedgerRange(_) => unreachable!("the listener never sends a range"),
             };
@@ -754,6 +811,53 @@ mod tests {
             "every request after the first pages with the cursor: {requests:?}"
         );
         assert_eq!(state.checkpoint().unwrap().last_ledger, WINDOW.latest);
+    }
+
+    #[tokio::test]
+    async fn twelve_contracts_are_chunked_and_paged_without_skipping_or_duplicating_events() {
+        let contract_ids: Vec<String> = (0..12).map(|id| format!("CCONTRACT{id}")).collect();
+        let events: Vec<Event> = (1..=24)
+            .map(|tx| {
+                let contract_id = &contract_ids[(tx as usize - 1) % contract_ids.len()];
+                event_for_contract(1_500, tx, 0, contract_id)
+            })
+            .collect();
+        let expected: Vec<String> = events.iter().map(|event| event.id.clone()).collect();
+        let rpc = MockRpc::new(WINDOW.oldest, WINDOW.latest, events);
+        let mut config = sample_config();
+        config.contract_ids = contract_ids.clone();
+        let listener = EventListener::new(config).with_batch_limit(10);
+        let mut state = ListenerState {
+            checkpoint: Some(checkpoint(1_500, None)),
+            loaded: true,
+            cursor_trusted: false,
+        };
+
+        let mut read = Vec::new();
+        for _ in 0..10 {
+            let outcome = listener.poll_once(&rpc, &mut state).await.unwrap();
+            read.extend(outcome.events.into_iter().map(|event| event.event_id));
+            if !outcome.page_full {
+                break;
+            }
+        }
+
+        assert_eq!(read, expected, "every event should be read once, in order");
+        let expected_chunks: Vec<Vec<String>> =
+            contract_ids.chunks(5).map(<[String]>::to_vec).collect();
+        let filter_requests = rpc.contract_id_requests();
+        assert!(filter_requests.iter().all(|ids| ids.len() <= 5));
+        assert!(filter_requests
+            .chunks(expected_chunks.len())
+            .all(|poll| poll == expected_chunks));
+
+        let starts = rpc.requests();
+        assert_eq!(starts.len(), filter_requests.len());
+        assert_eq!(starts[0], StartPosition::Ledger(1_500));
+        for poll in starts.chunks(expected_chunks.len()).skip(1) {
+            assert!(poll.iter().all(|start| start == &poll[0]));
+            assert!(matches!(poll[0], StartPosition::Cursor(_)));
+        }
     }
 
     /// An RPC that always fails, like an unreachable node.

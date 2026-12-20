@@ -262,7 +262,11 @@ mod tests {
 
     #[test]
     fn invalid_contract_ids_are_rejected_with_the_bad_value() {
-        for bad in ["CA123", "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "not-a-contract"] {
+        for bad in [
+            "CA123",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+            "not-a-contract",
+        ] {
             let pairs = [
                 ("DATABASE_URL", "postgres://localhost/test"),
                 ("SOROBAN_RPC_URL", "https://rpc.example.org"),
