@@ -2,39 +2,67 @@
   {
     "event_type": "transfer",
     "topic": ["transfer", "from", "to"],
-    "xdr_payload": "contracts/event-emitter/test_snapshots/tests/emits_transfer_event.1.json",
+    "xdr_payload": "fixtures/event-schema/transfer.b64",
     "data": {
-      "asset": "USDC",
-      "amount": "10000000"
+      "topics": [
+        "transfer",
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+      ],
+      "value": {
+        "asset": "USDC",
+        "amount": "10000000"
+      }
     }
   },
   {
     "event_type": "mint",
     "topic": ["mint", "to"],
-    "xdr_payload": "contracts/event-emitter/test_snapshots/tests/emits_mint_event.1.json",
+    "xdr_payload": "fixtures/event-schema/mint.b64",
     "data": {
-      "asset": "USDC",
-      "amount": "50000000"
+      "topics": [
+        "mint",
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+      ],
+      "value": {
+        "asset": "USDC",
+        "amount": "50000000"
+      }
     }
   },
   {
     "event_type": "swap",
     "topic": ["swap", "trader", "asset_in", "asset_out"],
-    "xdr_payload": "contracts/event-emitter/test_snapshots/tests/emits_swap_event.1.json",
+    "xdr_payload": "fixtures/event-schema/swap.b64",
     "data": {
-      "amount_in": "10000000",
-      "amount_out": "9960000",
-      "max_slippage_bps": 50
+      "topics": [
+        "swap",
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+        "USDC",
+        "XLM"
+      ],
+      "value": {
+        "amount_in": "10000000",
+        "amount_out": "9960000",
+        "max_slippage_bps": 50
+      }
     }
   },
   {
     "event_type": "approve",
     "topic": ["approve", "owner", "spender"],
-    "xdr_payload": "contracts/event-emitter/test_snapshots/tests/emits_approve_event.1.json",
+    "xdr_payload": "fixtures/event-schema/approve.b64",
     "data": {
-      "asset": "USDC",
-      "amount": "25000000",
-      "expires_at_ledger": 1234567
+      "topics": [
+        "approve",
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+      ],
+      "value": {
+        "asset": "USDC",
+        "amount": "25000000",
+        "expires_at_ledger": 1234567
+      }
     }
   }
 ]

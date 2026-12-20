@@ -679,4 +679,47 @@ mod tests {
             json!({ "type": "error", "error_type": "contract", "code": 7 })
         );
     }
+
+    /// The JSON blocks under "Decoder output:" in docs/event-schema.md.
+    fn documented_outputs() -> Vec<Value> {
+        include_str!("../../docs/event-schema.md")
+            .split("Decoder output:\n\n```json\n")
+            .skip(1)
+            .map(|rest| serde_json::from_str(rest.split("```").next().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// The fixtures are events the sample contract emitted; its own tests check
+    /// that they still match. See docs/event-schema.md ("XDR fixtures").
+    #[test]
+    fn sample_contract_events_decode_to_the_documented_output() {
+        let samples: Vec<Value> = serde_json::from_str(include_str!(
+            "../../fixtures/event-schema/sample-events.json"
+        ))
+        .unwrap();
+        let mut decoded = Vec::new();
+        for sample in &samples {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(sample["xdr_payload"].as_str().unwrap());
+            let xdr_payload = std::fs::read_to_string(&path).unwrap();
+            // `decode` also accepts a bare ScVal; these must be whole events.
+            ContractEvent::from_xdr_base64(xdr_payload.trim(), Limits::none()).unwrap();
+            let event = XdrDecoder::new()
+                .decode(&RawEvent {
+                    event_id: "0000000042-0000000001".to_string(),
+                    ledger_seq: 42,
+                    ledger_closed_at: "2026-04-17T00:00:00Z".to_string(),
+                    tx_hash: "tx".to_string(),
+                    contract_id: "CCONTRACT".to_string(),
+                    xdr_payload,
+                })
+                .unwrap();
+            assert_eq!(json!(event.event_type), sample["event_type"]);
+            assert_eq!(event.data, sample["data"], "{}", event.event_type);
+            decoded.push(json!({ "event_type": event.event_type, "data": event.data }));
+        }
+        let families: Vec<&Value> = decoded.iter().map(|event| &event["event_type"]).collect();
+        assert_eq!(families, ["transfer", "mint", "swap", "approve"]);
+        assert_eq!(decoded, documented_outputs());
+    }
 }
