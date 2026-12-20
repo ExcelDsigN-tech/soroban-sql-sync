@@ -226,14 +226,24 @@ pub struct EventListener {
 
 impl EventListener {
     pub fn new(config: Config) -> Self {
+        let poll_interval_ms = if config.poll_interval_ms == 0 {
+            DEFAULT_POLL_INTERVAL_MS
+        } else {
+            config.poll_interval_ms
+        };
+        let batch_limit = if config.rpc_batch_limit == 0 {
+            DEFAULT_BATCH_LIMIT
+        } else {
+            config.rpc_batch_limit
+        };
         Self {
             config,
             status: ListenerStatus::default(),
             pool: None,
-            poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+            poll_interval: Duration::from_millis(poll_interval_ms),
             base_backoff_ms: DEFAULT_BASE_BACKOFF_MS,
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
-            batch_limit: DEFAULT_BATCH_LIMIT,
+            batch_limit,
         }
     }
 
@@ -285,13 +295,11 @@ impl EventListener {
             });
             let xdr_payload = payload_json.to_string();
 
-            info!(
+            tracing::debug!(
                 ledger = ev.ledger,
                 contract_id = %ev.contract_id,
                 tx_hash = %tx_hash,
                 event_id = %ev.id,
-                topic_count = ev.topic.len(),
-                xdr_payload = %xdr_payload,
                 "Ingested Soroban contract event"
             );
 
@@ -1040,6 +1048,10 @@ mod tests {
             api_addr: "127.0.0.1:3000".parse().unwrap(),
             galexie_dir: None,
             cors_allowed_origins: vec![],
+            events_query_timeout: Duration::from_millis(30_000),
+            poll_interval_ms: 5_000,
+            rpc_batch_limit: 100,
+            database_max_connections: 10,
         }
     }
 

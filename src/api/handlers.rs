@@ -366,7 +366,7 @@ async fn correlation_id_middleware(mut request: Request<Body>, next: Next) -> Re
         .headers()
         .get(&header_name)
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.trim().is_empty())
+        .filter(|value| is_valid_correlation_id(value))
         .map(ToOwned::to_owned)
         .unwrap_or_else(next_correlation_id);
 
@@ -399,6 +399,14 @@ async fn correlation_id_middleware(mut request: Request<Body>, next: Next) -> Re
 
 fn correlation_header() -> HeaderName {
     HeaderName::from_static("x-correlation-id")
+}
+
+fn is_valid_correlation_id(value: &str) -> bool {
+    let len = value.len();
+    (1..=128).contains(&len)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn next_correlation_id() -> String {
@@ -584,6 +592,54 @@ mod tests {
         assert_eq!(body["database"], "connected");
         assert_eq!(body["ingestion"], "running");
         assert_eq!(body["latest_ledger"], 1_001);
+    }
+
+    #[tokio::test]
+    async fn invalid_correlation_ids_are_replaced_with_a_generated_value() {
+        let (router, _running) = health_router(Database::Up, Some(Duration::from_secs(5)));
+        for bad in ["has space", "bad/id", &"a".repeat(129)] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .header("x-correlation-id", bad)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let echoed = response
+                .headers()
+                .get("x-correlation-id")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_ne!(echoed, bad);
+            assert!(echoed.starts_with("soroban-sql-sync-"), "{echoed}");
+        }
+
+        let valid = "Trace_id.1-OK";
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("x-correlation-id", valid)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("x-correlation-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            valid
+        );
     }
 
     /// A router whose listener runs until the returned guard is dropped.

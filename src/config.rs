@@ -1,7 +1,19 @@
 use anyhow::{bail, Context, Result};
 use axum::http::HeaderValue;
 use std::net::SocketAddr;
-use std::{env, ffi::OsString, fmt, path::PathBuf};
+use std::{env, ffi::OsString, fmt, path::PathBuf, time::Duration};
+
+/// Ceiling we accept for the per-query deadline. A value above this
+/// would make the timeout meaningless (the client's own TCP read
+/// timeout would fire first) and lets a pathological filter hold
+/// a database connection for most of an hour — exactly what #130
+/// closes.
+const EVENTS_QUERY_TIMEOUT_MAX_MS: u64 = 10 * 60 * 1_000;
+
+/// Default per-query deadline for `/events`. Conservative: longer
+/// than any healthy query we have observed, short enough that a
+/// stuck one releases its connection before the pool drains.
+const EVENTS_QUERY_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 
 #[derive(Clone)]
 pub struct Config {
@@ -12,6 +24,14 @@ pub struct Config {
     pub galexie_dir: Option<PathBuf>,
     /// Browser origins allowed to read the API. Empty means no CORS headers.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    /// Per-query deadline for the `/events` endpoint (#130). The
+    /// handler cancels the query once this elapses and returns
+    /// 504 with a Problem+JSON body so the client knows it was
+    /// deadline-cut rather than crashed.
+    pub events_query_timeout: Duration,
+    pub poll_interval_ms: u64,
+    pub rpc_batch_limit: usize,
+    pub database_max_connections: u32,
 }
 
 // Hand-written so `{:?}` never prints the database URL (it holds the password).
@@ -24,8 +44,29 @@ impl fmt::Debug for Config {
             .field("api_addr", &self.api_addr)
             .field("galexie_dir", &self.galexie_dir)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("events_query_timeout", &self.events_query_timeout)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("rpc_batch_limit", &self.rpc_batch_limit)
+            .field("database_max_connections", &self.database_max_connections)
             .finish()
     }
+}
+
+fn parse_events_query_timeout(raw: &str) -> Result<Duration> {
+    let ms: u64 = raw.trim().parse().with_context(|| {
+        format!(
+            "EVENTS_QUERY_TIMEOUT_MS must be a non-negative integer in milliseconds, got {raw:?}"
+        )
+    })?;
+    if ms == 0 {
+        bail!("EVENTS_QUERY_TIMEOUT_MS must be greater than zero");
+    }
+    if ms > EVENTS_QUERY_TIMEOUT_MAX_MS {
+        bail!(
+            "EVENTS_QUERY_TIMEOUT_MS of {ms}ms exceeds the {EVENTS_QUERY_TIMEOUT_MAX_MS}ms ceiling"
+        );
+    }
+    Ok(Duration::from_millis(ms))
 }
 
 impl Config {
@@ -57,6 +98,11 @@ impl Config {
         if contract_ids.is_empty() {
             bail!("CONTRACT_IDS must contain at least one contract ID");
         }
+        for contract_id in &contract_ids {
+            if !is_contract_strkey(contract_id) {
+                bail!("CONTRACT_IDS contains an invalid contract ID: {contract_id}");
+            }
+        }
 
         let api_addr = var("API_ADDR")
             .unwrap_or_else(|| "127.0.0.1:3000".to_string())
@@ -65,6 +111,31 @@ impl Config {
         let galexie_dir = lookup("GALEXIE_DIR").map(PathBuf::from);
         let cors_allowed_origins =
             parse_cors_origins(&var("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
+        let events_query_timeout = match var("EVENTS_QUERY_TIMEOUT_MS") {
+            Some(raw) => parse_events_query_timeout(&raw)?,
+            None => Duration::from_millis(EVENTS_QUERY_TIMEOUT_DEFAULT_MS),
+        };
+        let poll_interval_ms = parse_u64_var(
+            "POLL_INTERVAL_MS",
+            var("POLL_INTERVAL_MS").as_deref(),
+            5_000,
+            1,
+            u64::MAX,
+        )?;
+        let rpc_batch_limit = parse_usize_var(
+            "RPC_BATCH_LIMIT",
+            var("RPC_BATCH_LIMIT").as_deref(),
+            100,
+            1,
+            10_000,
+        )?;
+        let database_max_connections = parse_u32_var(
+            "DATABASE_MAX_CONNECTIONS",
+            var("DATABASE_MAX_CONNECTIONS").as_deref(),
+            10,
+            2,
+            u32::MAX,
+        )?;
 
         Ok(Config {
             database_url,
@@ -73,8 +144,99 @@ impl Config {
             api_addr,
             galexie_dir,
             cors_allowed_origins,
+            events_query_timeout,
+            poll_interval_ms,
+            rpc_batch_limit,
+            database_max_connections,
         })
     }
+}
+
+fn parse_u64_var(name: &str, raw: Option<&str>, default: u64, min: u64, max: u64) -> Result<u64> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    let value: u64 = raw
+        .parse()
+        .with_context(|| format!("{name} must be an integer"))?;
+    if value < min || value > max {
+        bail!("{name} must be between {min} and {max}");
+    }
+    Ok(value)
+}
+
+fn parse_usize_var(
+    name: &str,
+    raw: Option<&str>,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize> {
+    Ok(parse_u64_var(name, raw, default as u64, min as u64, max as u64)? as usize)
+}
+
+fn parse_u32_var(name: &str, raw: Option<&str>, default: u32, min: u32, max: u32) -> Result<u32> {
+    Ok(parse_u64_var(
+        name,
+        raw,
+        u64::from(default),
+        u64::from(min),
+        u64::from(max),
+    )? as u32)
+}
+
+/// Stellar contract strkey: version byte 0x10 (`C...`), 32-byte payload, CRC16.
+fn is_contract_strkey(value: &str) -> bool {
+    if value.len() != 56 || !value.starts_with('C') {
+        return false;
+    }
+    let Some(decoded) = decode_base32(value) else {
+        return false;
+    };
+    if decoded.len() != 35 || decoded[0] != 0x10 {
+        return false;
+    }
+    let checksum = u16::from_le_bytes([decoded[33], decoded[34]]);
+    crc16_xmodem(&decoded[..33]) == checksum
+}
+
+fn decode_base32(value: &str) -> Option<Vec<u8>> {
+    let mut bits: u32 = 0;
+    let mut bit_count = 0;
+    let mut out = Vec::with_capacity(35);
+    for byte in value.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'2'..=b'7' => byte - b'2' + 26,
+            _ => return None,
+        };
+        bits = (bits << 5) | u32::from(digit);
+        bit_count += 5;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            out.push((bits >> bit_count) as u8);
+            bits &= (1 << bit_count) - 1;
+        }
+    }
+    if bit_count > 0 && bits != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for byte in data {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
 }
 
 /// Parses a comma-separated list of origins. Browsers send an origin as exactly
@@ -116,7 +278,10 @@ mod tests {
             env::set_var("DATABASE_URL", "postgres://localhost/test");
         }
         env::set_var("SOROBAN_RPC_URL", "https://soroban-rpc.stellar.org");
-        env::set_var("CONTRACT_IDS", "CA123,CA456");
+        env::set_var(
+            "CONTRACT_IDS",
+            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC,CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR",
+        );
 
         let config = Config::from_env();
         assert!(config.is_ok());
@@ -139,7 +304,10 @@ mod tests {
     const REQUIRED: [(&str, &str); 3] = [
         ("DATABASE_URL", "postgres://localhost/test"),
         ("SOROBAN_RPC_URL", "https://rpc.example.org"),
-        ("CONTRACT_IDS", "CA123"),
+        (
+            "CONTRACT_IDS",
+            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+        ),
     ];
 
     fn without(missing: &str) -> Vec<(&'static str, &'static str)> {
@@ -180,10 +348,49 @@ mod tests {
         let pairs = [
             ("DATABASE_URL", "postgres://localhost/test"),
             ("SOROBAN_RPC_URL", "https://rpc.example.org"),
-            ("CONTRACT_IDS", " CA1 , ,CA2,"),
+            (
+                "CONTRACT_IDS",
+                " CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC , ,CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR,",
+            ),
         ];
         let cfg = Config::from_lookup(lookup(&pairs)).unwrap();
-        assert_eq!(cfg.contract_ids, ["CA1", "CA2"]);
+        assert_eq!(
+            cfg.contract_ids,
+            [
+                "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+                "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_contract_ids_are_rejected_with_the_bad_value() {
+        for bad in [
+            "CA123",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+            "not-a-contract",
+        ] {
+            let pairs = [
+                ("DATABASE_URL", "postgres://localhost/test"),
+                ("SOROBAN_RPC_URL", "https://rpc.example.org"),
+                ("CONTRACT_IDS", bad),
+            ];
+            let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!("CONTRACT_IDS contains an invalid contract ID: {bad}"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_contract_strkeys_are_accepted() {
+        let cfg = Config::from_lookup(lookup(&REQUIRED)).unwrap();
+        assert_eq!(
+            cfg.contract_ids,
+            ["CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"]
+        );
     }
 
     #[test]
@@ -219,10 +426,43 @@ mod tests {
             api_addr: "127.0.0.1:3000".parse().unwrap(),
             galexie_dir: None,
             cors_allowed_origins: vec![],
+            events_query_timeout: Duration::from_millis(EVENTS_QUERY_TIMEOUT_DEFAULT_MS),
+            poll_interval_ms: 5_000,
+            rpc_batch_limit: 100,
+            database_max_connections: 10,
         };
         let out = format!("{cfg:?}");
         assert!(!out.contains("s3cret"));
         assert!(out.contains("<redacted>"));
+    }
+
+    #[test]
+    fn events_query_timeout_defaults_and_overrides() {
+        let cfg = Config::from_lookup(lookup(&REQUIRED)).unwrap();
+        assert_eq!(
+            cfg.events_query_timeout,
+            Duration::from_millis(EVENTS_QUERY_TIMEOUT_DEFAULT_MS)
+        );
+
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("EVENTS_QUERY_TIMEOUT_MS", "5000"));
+        let cfg = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(cfg.events_query_timeout, Duration::from_millis(5000));
+    }
+
+    #[test]
+    fn events_query_timeout_rejects_zero_negative_and_over_ceiling() {
+        for (bad, expected_fragment) in [
+            ("0", "greater than zero"),
+            ("not a number", "non-negative integer"),
+            ("-500", "non-negative integer"),
+            ("99999999999", "ceiling"),
+        ] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(("EVENTS_QUERY_TIMEOUT_MS", bad));
+            let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+            assert!(err.contains(expected_fragment), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -246,6 +486,54 @@ mod tests {
         ] {
             let err = parse_cors_origins(bad).unwrap_err().to_string();
             assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn poll_batch_and_pool_sizes_default_when_unset() {
+        let cfg = Config::from_lookup(lookup(&REQUIRED)).unwrap();
+        assert_eq!(cfg.poll_interval_ms, 5_000);
+        assert_eq!(cfg.rpc_batch_limit, 100);
+        assert_eq!(cfg.database_max_connections, 10);
+    }
+
+    #[test]
+    fn poll_batch_and_pool_sizes_can_be_set() {
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("POLL_INTERVAL_MS", "1500"));
+        pairs.push(("RPC_BATCH_LIMIT", "250"));
+        pairs.push(("DATABASE_MAX_CONNECTIONS", "4"));
+        let cfg = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(cfg.poll_interval_ms, 1_500);
+        assert_eq!(cfg.rpc_batch_limit, 250);
+        assert_eq!(cfg.database_max_connections, 4);
+    }
+
+    #[test]
+    fn invalid_poll_interval_is_rejected_by_name() {
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("POLL_INTERVAL_MS", "0"));
+        let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+        assert!(err.contains("POLL_INTERVAL_MS"), "{err}");
+    }
+
+    #[test]
+    fn invalid_rpc_batch_limit_is_rejected_by_name() {
+        for bad in ["0", "10001", "nope"] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(("RPC_BATCH_LIMIT", bad));
+            let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+            assert!(err.contains("RPC_BATCH_LIMIT"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_database_max_connections_is_rejected_by_name() {
+        for bad in ["1", "0", "many"] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(("DATABASE_MAX_CONNECTIONS", bad));
+            let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+            assert!(err.contains("DATABASE_MAX_CONNECTIONS"), "{bad}: {err}");
         }
     }
 }

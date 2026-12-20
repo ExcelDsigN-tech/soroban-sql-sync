@@ -82,7 +82,7 @@ cannot move or overwrite the live listener checkpoint.
 Defined in `migrations/`; documented in [migrations/README.md](./migrations/README.md).
 
 - `ledgers`: one row per ledger that has stored events, unique on `sequence`. `hash` is null for rows written by ingestion.
-- `contract_events`: one row per event, unique on the RPC `event_id`, with decoded `data` as `JSONB`. It references `ledgers(sequence)`, so a ledger row must exist before its events are written. Indexed on contract, ledger, type and creation time.
+- `contract_events`: one row per event, unique on the RPC `event_id`, with decoded `data` as `JSONB`. It references `ledgers(sequence)`, so a ledger row must exist before its events are written. Indexed on contract, ledger, type, creation time and `(contract_id, ledger_seq DESC, id DESC)` for the latest-events-by-contract query.
 - `transaction_meta`: reserved for per-transaction data; nothing writes to it yet.
 - `sync_state`: the listener's checkpoint, one row: the RPC paging `cursor` and the `last_ledger` it points into.
 
