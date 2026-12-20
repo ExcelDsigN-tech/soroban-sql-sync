@@ -132,10 +132,12 @@ pub fn scval_to_json(val: &ScVal) -> Result<Value, DecodeError> {
         ScVal::Bool(b) => Ok(Value::Bool(*b)),
         ScVal::U32(n) => Ok(json!(*n)),
         ScVal::I32(n) => Ok(json!(*n)),
-        ScVal::U64(n) => Ok(json!(*n)),
-        ScVal::I64(n) => Ok(json!(*n)),
-        ScVal::Timepoint(tp) => Ok(json!(tp.0)),
-        ScVal::Duration(dur) => Ok(json!(dur.0)),
+        // 64-bit integers are decimal strings: JSON numbers lose precision
+        // above 2^53 in JavaScript and similar parsers.
+        ScVal::U64(n) => Ok(Value::String(n.to_string())),
+        ScVal::I64(n) => Ok(Value::String(n.to_string())),
+        ScVal::Timepoint(tp) => Ok(Value::String(tp.0.to_string())),
+        ScVal::Duration(dur) => Ok(Value::String(dur.0.to_string())),
         ScVal::U128(parts) => Ok(Value::String(u128_from_parts(parts).to_string())),
         ScVal::I128(parts) => Ok(Value::String(i128_from_parts(parts).to_string())),
         ScVal::Symbol(sym) => Ok(Value::String(sym.to_utf8_string_lossy())),
@@ -211,6 +213,57 @@ mod tests {
         ClaimableBalanceId, ContractId, Hash, MuxedEd25519Account, PoolId, ScAddress, ScBytes,
         ScSymbol, ScVec, Uint256, VecM, WriteXdr,
     };
+
+    #[test]
+    fn sixty_four_bit_integers_encode_as_decimal_strings() {
+        use stellar_xdr::{Duration as ScDuration, TimePoint};
+
+        // 2^53 + 1 cannot be represented exactly as an f64 JSON number.
+        let beyond_2_53: u64 = (1 << 53) + 1;
+        assert_eq!(
+            scval_to_json(&ScVal::U64(beyond_2_53)).unwrap(),
+            json!("9007199254740993")
+        );
+        assert_eq!(scval_to_json(&ScVal::U64(0)).unwrap(), json!("0"));
+        assert_eq!(
+            scval_to_json(&ScVal::U64(u64::MAX)).unwrap(),
+            json!("18446744073709551615")
+        );
+        assert_eq!(
+            scval_to_json(&ScVal::I64(i64::MIN)).unwrap(),
+            json!("-9223372036854775808")
+        );
+        assert_eq!(
+            scval_to_json(&ScVal::I64(i64::MAX)).unwrap(),
+            json!("9223372036854775807")
+        );
+        assert_eq!(
+            scval_to_json(&ScVal::I64(-((1 << 53) + 1))).unwrap(),
+            json!("-9007199254740993")
+        );
+        assert_eq!(
+            scval_to_json(&ScVal::Timepoint(TimePoint(u64::MAX))).unwrap(),
+            json!("18446744073709551615")
+        );
+        assert_eq!(
+            scval_to_json(&ScVal::Duration(ScDuration(beyond_2_53))).unwrap(),
+            json!("9007199254740993")
+        );
+    }
+
+    #[test]
+    fn thirty_two_bit_integers_and_128_bit_integers_keep_their_encoding() {
+        assert_eq!(scval_to_json(&ScVal::U32(u32::MAX)).unwrap(), json!(4_294_967_295_u32));
+        assert_eq!(scval_to_json(&ScVal::I32(i32::MIN)).unwrap(), json!(-2_147_483_648_i32));
+        assert_eq!(
+            scval_to_json(&ScVal::U128(UInt128Parts { hi: 0, lo: 5 })).unwrap(),
+            json!("5")
+        );
+        assert_eq!(
+            scval_to_json(&ScVal::I128(Int128Parts { hi: -1, lo: u64::MAX })).unwrap(),
+            json!("-1")
+        );
+    }
 
     #[test]
     fn test_decode_symbol_address_integers_bytes_and_vec() {
