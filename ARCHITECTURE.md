@@ -36,7 +36,7 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 | Path | What it does |
 |---|---|
 | `src/main.rs` | Loads `.env`, reads config, opens a connection pool (10 connections), runs migrations, then runs the listener and the API until SIGINT or SIGTERM. Exits non-zero if either fails |
-| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`, `GALEXIE_DIR`, `CORS_ALLOWED_ORIGINS`. The `Debug` output redacts the database URL |
+| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`, `GALEXIE_DIR`, `CORS_ALLOWED_ORIGINS`, `EVENTS_QUERY_TIMEOUT_MS`. The `Debug` output redacts the database URL |
 | `src/types.rs` | Types shared between modules: `RawEvent`, `DecodedEvent`, and the API response shapes |
 | `src/ingest/listener.rs` | `EventListener`: polls `getEvents`, filters to the configured contracts, saves a checkpoint, retries with exponential backoff |
 | `src/ingest/decoder.rs` | `XdrDecoder`: turns a `RawEvent`'s base64 XDR into JSON. `scval_to_json` maps each `ScVal` type |
@@ -64,7 +64,7 @@ How values are encoded (128-bit integers as decimal strings, bytes as hex, addre
 
 `create_router` wraps an `EventRepository` in the `EventStore` trait. Handlers only see the trait, so route tests run against an in-memory `FakeStore` without a database.
 
-`GET /events/{contract_id}` validates the query first (`page` at least 1, `page_size` 1 to 500, `from_ledger` not above `to_ledger`, no offset overflow), then runs a filtered select and a matching count. Every response carries an `x-correlation-id` header, taken from the request or generated, and errors use one JSON shape: `{error, code}`.
+`GET /events/{contract_id}` validates the query first (`page` at least 1, `page_size` 1 to 500, `from_ledger` not above `to_ledger`, no offset overflow), then runs a matching count and a filtered select. Both share one deadline, `EVENTS_QUERY_TIMEOUT_MS`; when it runs out the answer is a 503 with `code: "timeout"`. Every response carries an `x-correlation-id` header, taken from the request or generated, and errors use one JSON shape: `{error, code}`.
 
 `GET /health` runs `SELECT 1` with a 2 second timeout and answers 503 if it fails. Ingestion is `stopped` when the listener is not running in this process (`ListenerStatus`), `stalled` when `sync_state.updated_at` is more than 60 seconds old, and otherwise `running`.
 

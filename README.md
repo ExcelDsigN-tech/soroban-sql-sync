@@ -192,6 +192,7 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 | `POLL_INTERVAL_MS` | No | `5000` | Listener poll interval in milliseconds; must be at least 1 | `1500` |
 | `RPC_BATCH_LIMIT` | No | `100` | `getEvents` page size, 1 to 10000 | `250` |
 | `DATABASE_MAX_CONNECTIONS` | No | `10` | PostgreSQL pool size; must be at least 2 | `4` |
+| `EVENTS_QUERY_TIMEOUT_MS` | No | `30000` | How long one `GET /events` request may wait for the database, in milliseconds, 1 to 600000. Covers its count and page queries together; when it runs out the API answers `503` with `code: "timeout"` | `5000` |
 | `RUST_LOG` | No | `info` | `tracing` filter level | `info` |
 
 A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. Each contract ID must be a `C...` strkey, or start-up fails with a message that names the bad value. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
@@ -313,6 +314,14 @@ Error responses use a consistent JSON shape:
   "code": "bad_request"
 }
 ```
+
+| Status | `code` | When |
+|--------|--------|------|
+| `400` | `bad_request` | A query parameter is out of range |
+| `500` | `internal_error` | A database error or a bug in the handler. The cause is logged, not returned |
+| `503` | `timeout` | The database did not answer a `GET /events` request within `EVENTS_QUERY_TIMEOUT_MS`. Narrow the filters or try again later |
+
+`GET /health` also answers `503` when the database is unavailable, with its usual health body instead of this shape.
 
 Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs. The value is accepted only when it is 1 to 128 characters of `[A-Za-z0-9._-]`; any other value is ignored and a new id is generated.
 
