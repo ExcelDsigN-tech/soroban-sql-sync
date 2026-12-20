@@ -3,7 +3,8 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use stellar_xdr::{
-    ContractEvent, ContractEventBody, Int128Parts, Limits, ReadXdr, ScVal, UInt128Parts,
+    ContractEvent, ContractEventBody, ContractExecutable, Int128Parts, Limits, ReadXdr,
+    ScContractInstance, ScError, ScErrorCode, ScMap, ScVal, UInt128Parts,
 };
 use thiserror::Error;
 use tracing::warn;
@@ -14,8 +15,6 @@ pub enum DecodeError {
     EmptyPayload,
     #[error("malformed XDR payload: {0}")]
     MalformedXdr(String),
-    #[error("unsupported Soroban XDR type: {0}")]
-    UnsupportedType(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +125,10 @@ impl XdrDecoder {
     }
 }
 
+/// Maps an `ScVal` to the JSON documented in docs/event-schema.md ("Value Encoding").
+///
+/// The match has no catch-all arm on purpose: a variant added by a future
+/// protocol must be given a shape here before the crate compiles.
 pub fn scval_to_json(val: &ScVal) -> Result<Value, DecodeError> {
     match val {
         ScVal::Void => Ok(Value::Null),
@@ -159,20 +162,86 @@ pub fn scval_to_json(val: &ScVal) -> Result<Value, DecodeError> {
             let Some(map_m) = opt_map else {
                 return Ok(Value::Object(Map::new()));
             };
-            let mut obj = Map::new();
-            for entry in map_m.iter() {
-                let key_json = scval_to_json(&entry.key)?;
-                let key_str = match key_json {
-                    Value::String(s) => s,
-                    other => other.to_string(),
-                };
-                let val_json = scval_to_json(&entry.val)?;
-                obj.insert(key_str, val_json);
-            }
-            Ok(Value::Object(obj))
+            scmap_to_json(map_m)
         }
-        other => Err(DecodeError::UnsupportedType(format!("{other:?}"))),
+        ScVal::Error(error) => Ok(scerror_to_json(error)),
+        ScVal::ContractInstance(instance) => contract_instance_to_json(instance),
+        ScVal::LedgerKeyContractInstance => Ok(json!({ "type": "ledger_key_contract_instance" })),
+        ScVal::LedgerKeyNonce(key) => Ok(json!({
+            "type": "ledger_key_nonce",
+            // Encoded like any other i64.
+            "nonce": scval_to_json(&ScVal::I64(key.nonce))?,
+        })),
+        ScVal::ExecutableTag(tag) => Ok(json!({
+            "type": "executable_tag",
+            "tag": tag.to_utf8_string_lossy(),
+        })),
     }
+}
+
+fn scmap_to_json(map: &ScMap) -> Result<Value, DecodeError> {
+    let mut obj = Map::new();
+    for entry in map.iter() {
+        let key_json = scval_to_json(&entry.key)?;
+        let key_str = match key_json {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
+        let val_json = scval_to_json(&entry.val)?;
+        obj.insert(key_str, val_json);
+    }
+    Ok(Value::Object(obj))
+}
+
+/// A contract's own error has the number the contract chose as its `code`;
+/// every other error type has a host error code, given by name.
+fn scerror_to_json(error: &ScError) -> Value {
+    let (error_type, code) = match error {
+        ScError::Contract(code) => ("contract", json!(*code)),
+        ScError::WasmVm(code) => ("wasm_vm", json!(error_code_name(*code))),
+        ScError::Context(code) => ("context", json!(error_code_name(*code))),
+        ScError::Storage(code) => ("storage", json!(error_code_name(*code))),
+        ScError::Object(code) => ("object", json!(error_code_name(*code))),
+        ScError::Crypto(code) => ("crypto", json!(error_code_name(*code))),
+        ScError::Events(code) => ("events", json!(error_code_name(*code))),
+        ScError::Budget(code) => ("budget", json!(error_code_name(*code))),
+        ScError::Value(code) => ("value", json!(error_code_name(*code))),
+        ScError::Auth(code) => ("auth", json!(error_code_name(*code))),
+    };
+    json!({ "type": "error", "error_type": error_type, "code": code })
+}
+
+/// Host error code names, spelled as in Stellar's XDR-JSON (SEP-51).
+fn error_code_name(code: ScErrorCode) -> &'static str {
+    match code {
+        ScErrorCode::ArithDomain => "arith_domain",
+        ScErrorCode::IndexBounds => "index_bounds",
+        ScErrorCode::InvalidInput => "invalid_input",
+        ScErrorCode::MissingValue => "missing_value",
+        ScErrorCode::ExistingValue => "existing_value",
+        ScErrorCode::ExceededLimit => "exceeded_limit",
+        ScErrorCode::InvalidAction => "invalid_action",
+        ScErrorCode::InternalError => "internal_error",
+        ScErrorCode::UnexpectedType => "unexpected_type",
+        ScErrorCode::UnexpectedSize => "unexpected_size",
+    }
+}
+
+fn contract_instance_to_json(instance: &ScContractInstance) -> Result<Value, DecodeError> {
+    let executable = match &instance.executable {
+        ContractExecutable::Wasm(hash) => {
+            json!({ "type": "wasm", "hash": bytes_to_hex(&hash.0) })
+        }
+        ContractExecutable::StellarAsset => json!({ "type": "stellar_asset" }),
+        ContractExecutable::ExternalRef(external) => json!({
+            "type": "external_ref",
+            "owner": external.executable_owner.to_string(),
+            "tag": external.tag.to_utf8_string_lossy(),
+        }),
+    };
+    // Null when the contract has no instance storage, {} when it is empty.
+    let storage = instance.storage.as_ref().map(scmap_to_json).transpose()?;
+    Ok(json!({ "type": "contract_instance", "executable": executable, "storage": storage }))
 }
 
 fn u128_from_parts(parts: &UInt128Parts) -> u128 {
@@ -211,8 +280,9 @@ impl Default for XdrDecoder {
 mod tests {
     use super::*;
     use stellar_xdr::{
-        ClaimableBalanceId, ContractId, Hash, Int256Parts, MuxedEd25519Account, PoolId, ScAddress,
-        ScBytes, ScSymbol, ScVec, UInt256Parts, Uint256, VecM, WriteXdr,
+        ClaimableBalanceId, ContractExecutableExternalRef, ContractId, Hash, Int256Parts,
+        MuxedEd25519Account, PoolId, ScAddress, ScBytes, ScNonceKey, ScString, ScSymbol, ScVec,
+        UInt256Parts, Uint256, VecM, WriteXdr,
     };
 
     #[test]
@@ -447,5 +517,166 @@ mod tests {
             });
             assert_eq!(decode_over_xdr(value), json!(expected));
         }
+    }
+
+    #[test]
+    fn every_error_type_decodes_with_its_type_and_code() {
+        let code = ScErrorCode::InvalidInput;
+        let cases = [
+            (ScError::WasmVm(code), "wasm_vm"),
+            (ScError::Context(code), "context"),
+            (ScError::Storage(code), "storage"),
+            (ScError::Object(code), "object"),
+            (ScError::Crypto(code), "crypto"),
+            (ScError::Events(code), "events"),
+            (ScError::Budget(code), "budget"),
+            (ScError::Value(code), "value"),
+            (ScError::Auth(code), "auth"),
+        ];
+        // One case per XDR variant, plus `Contract` below.
+        assert_eq!(cases.len() + 1, ScError::VARIANTS.len());
+        for (error, error_type) in cases {
+            assert_eq!(
+                decode_over_xdr(ScVal::Error(error)),
+                json!({ "type": "error", "error_type": error_type, "code": "invalid_input" })
+            );
+        }
+        for code in [0, 10, u32::MAX] {
+            assert_eq!(
+                decode_over_xdr(ScVal::Error(ScError::Contract(code))),
+                json!({ "type": "error", "error_type": "contract", "code": code })
+            );
+        }
+    }
+
+    #[test]
+    fn every_host_error_code_decodes_to_its_name() {
+        let names = ScErrorCode::VARIANTS
+            .map(|code| decode_over_xdr(ScVal::Error(ScError::Auth(code)))["code"].clone());
+        assert_eq!(
+            json!(names),
+            json!([
+                "arith_domain",
+                "index_bounds",
+                "invalid_input",
+                "missing_value",
+                "existing_value",
+                "exceeded_limit",
+                "invalid_action",
+                "internal_error",
+                "unexpected_type",
+                "unexpected_size",
+            ])
+        );
+    }
+
+    #[test]
+    fn contract_instances_decode_for_every_executable_with_and_without_storage() {
+        let symbol = |text: &str| ScVal::Symbol(ScSymbol::try_from(text).unwrap());
+        let owner = ScAddress::Contract(ContractId(Hash([0; 32])));
+        let executables = [
+            (
+                ContractExecutable::Wasm(Hash([0xab; 32])),
+                json!({ "type": "wasm", "hash": "ab".repeat(32) }),
+            ),
+            (
+                ContractExecutable::StellarAsset,
+                json!({ "type": "stellar_asset" }),
+            ),
+            (
+                ContractExecutable::ExternalRef(ContractExecutableExternalRef {
+                    executable_owner: owner,
+                    tag: ScString("v2".try_into().unwrap()),
+                }),
+                json!({
+                    "type": "external_ref",
+                    "owner": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+                    "tag": "v2",
+                }),
+            ),
+        ];
+        assert_eq!(executables.len(), ContractExecutable::VARIANTS.len());
+        let entries: ScMap = ScMap::sorted_from([
+            (symbol("admin"), ScVal::Bool(true)),
+            // A value inside storage is decoded like any other.
+            (symbol("last"), ScVal::Error(ScError::Contract(3))),
+        ])
+        .unwrap();
+        let storages = [
+            (None, Value::Null),
+            (Some(ScMap::default()), json!({})),
+            (
+                Some(entries),
+                json!({
+                    "admin": true,
+                    "last": { "type": "error", "error_type": "contract", "code": 3 },
+                }),
+            ),
+        ];
+        for (executable, executable_json) in &executables {
+            for (storage, storage_json) in &storages {
+                assert_eq!(
+                    decode_over_xdr(ScVal::ContractInstance(ScContractInstance {
+                        executable: executable.clone(),
+                        storage: storage.clone(),
+                    })),
+                    json!({
+                        "type": "contract_instance",
+                        "executable": executable_json,
+                        "storage": storage_json,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_keys_decode_as_tagged_objects() {
+        assert_eq!(
+            decode_over_xdr(ScVal::LedgerKeyContractInstance),
+            json!({ "type": "ledger_key_contract_instance" })
+        );
+        for nonce in [i64::MIN, -1, 0, i64::MAX] {
+            // The nonce is encoded exactly as a plain I64 is.
+            let encoded = decode_over_xdr(ScVal::I64(nonce));
+            let text = encoded.to_string();
+            assert_eq!(text.trim_matches('"'), nonce.to_string());
+            assert_eq!(
+                decode_over_xdr(ScVal::LedgerKeyNonce(ScNonceKey { nonce })),
+                json!({ "type": "ledger_key_nonce", "nonce": encoded })
+            );
+        }
+    }
+
+    #[test]
+    fn executable_tags_decode_as_tagged_objects() {
+        assert_eq!(
+            decode_over_xdr(ScVal::ExecutableTag(ScString("v2".try_into().unwrap()))),
+            json!({ "type": "executable_tag", "tag": "v2" })
+        );
+    }
+
+    /// An event whose value used to be stored as `decode_error` now decodes.
+    #[test]
+    fn an_event_carrying_an_error_value_is_not_a_decode_error() {
+        let b64 = |value: ScVal| value.to_xdr_base64(Limits::none()).unwrap();
+        let raw = RawEvent {
+            event_id: "0000000042-0000000001".to_string(),
+            ledger_seq: 42,
+            ledger_closed_at: "2026-04-17T00:00:00Z".to_string(),
+            tx_hash: "tx".to_string(),
+            contract_id: "CCONTRACT".to_string(),
+            xdr_payload: json!({
+                "topic": [b64(ScVal::Symbol(ScSymbol::try_from("failed").unwrap()))],
+                "value": b64(ScVal::Error(ScError::Contract(7))),
+            })
+            .to_string(),
+        };
+        let decoded = XdrDecoder::new().decode_non_fatal(&raw);
+        assert_eq!(decoded.event_type, "failed");
+        assert_eq!(
+            decoded.data["value"],
+            json!({ "type": "error", "error_type": "contract", "code": 7 })
+        );
     }
 }
