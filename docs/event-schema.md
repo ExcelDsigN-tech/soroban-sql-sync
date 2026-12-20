@@ -11,6 +11,10 @@ normalized into the same `DecodedEvent.event_type` values.
 - Asset identifiers use canonical Stellar asset codes when available.
 - Account identifiers are contract addresses serialized by the Soroban runtime.
 - Amounts are signed 128-bit integer token units.
+- Integer `ScVal`s of 64 bits or more (`U64`, `I64`, `Timepoint`, `Duration`,
+  `U128`, `I128`) are encoded as exact decimal strings, because JSON numbers
+  lose precision above 2^53 in common parsers. 32-bit integers stay JSON
+  numbers.
 - `ScAddress` values are rendered as their strkey form: accounts (`G...`),
   contracts (`C...`), muxed accounts (`M...`), claimable balances (`B...`),
   and liquidity pools (`L...`).
