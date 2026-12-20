@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use stellar_rpc_client::{Client, Event, EventStart, EventType, GetEventsResponse};
 use tokio::time::{sleep, Instant};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_BASE_BACKOFF_MS: u64 = 1_000;
@@ -509,10 +509,9 @@ impl EventListener {
                         warn!(
                             attempt = consecutive_failures,
                             backoff_ms = delay.as_millis() as u64,
-                            error = %err,
+                            error = %format_args!("{err:#}"),
                             "Transient Soroban RPC poll failure; retrying after backoff"
                         );
-                        error!("RPC poll error details: {err:#}");
                         delay
                     }
                 },
