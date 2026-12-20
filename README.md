@@ -17,7 +17,7 @@ A dApp that needs event history, analytics or a dashboard has to store events it
 Soroban SQL Sync aims to do that one job with as little setup as possible:
 
 - **Self-hosted.** Runs next to your own Postgres. No hosted service, no API keys beyond your RPC provider.
-- **Plain SQL.** Events land in ordinary tables (`ledgers`, `contract_events`, `transaction_meta`), so any SQL client, BI tool or backend can read them.
+- **Plain SQL.** Events land in ordinary tables (`ledgers` and `contract_events`; `transaction_meta` is reserved and currently unused), so any SQL client, BI tool or backend can read them.
 - **Configured by environment.** A database URL, an RPC URL and a list of contract IDs.
 
 ### When to use something else
@@ -209,6 +209,27 @@ Run the same checks CI runs:
 ./scripts/ci-local.sh full   # all + migrations (needs PostgreSQL and sqlx-cli)
 ./scripts/ci-local.sh fix    # apply cargo fmt and clippy fixes
 ```
+
+## Load testing
+
+`scripts/load-test.sh` seeds PostgreSQL with synthetic events for 10, 100 and
+1000 contracts, then reports ingest throughput and `GET /events` p50/p95
+latency for each tier. It is a manual benchmark and is **not** run in CI.
+
+Prerequisites: `psql` and `curl` on `PATH`, a migrated PostgreSQL database
+(`DATABASE_URL`) and a running API (`API_URL`, default `http://127.0.0.1:3000`).
+
+```bash
+DATABASE_URL=postgres://postgres:password@localhost:5432/soroban_sql_sync \
+API_URL=http://127.0.0.1:3000 \
+./scripts/load-test.sh
+```
+
+Tunables (environment variables): `CONTRACT_COUNTS` (default `10 100 1000`),
+`EVENTS_PER_CONTRACT` (100), `SAMPLE_REQUESTS` (50), `BATCH_SIZE` (500) and
+`LEDGER_START` (3900000000). Rows it creates use `CLOADTEST*` contract IDs and
+are removed afterwards. See [docs/load-test-results.md](./docs/load-test-results.md)
+for the results table and known limits.
 
 ## REST API
 
