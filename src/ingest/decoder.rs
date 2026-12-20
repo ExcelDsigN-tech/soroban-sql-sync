@@ -33,12 +33,7 @@ impl XdrDecoder {
     }
 
     pub fn decode(&self, raw: &RawEvent) -> Result<DecodedEvent> {
-        let trimmed = raw.xdr_payload.trim();
-        if trimmed.is_empty() {
-            return Err(DecodeError::EmptyPayload.into());
-        }
-
-        let (event_type, data) = self.decode_payload_str(trimmed)?;
+        let (event_type, data) = self.decode_payload(&raw.xdr_payload)?;
 
         Ok(DecodedEvent {
             ledger_seq: raw.ledger_seq,
@@ -75,7 +70,13 @@ impl XdrDecoder {
         }
     }
 
-    fn decode_payload_str(&self, payload: &str) -> Result<(String, Value), DecodeError> {
+    /// Decodes a [`RawEvent::xdr_payload`] into its event type and data.
+    pub fn decode_payload(&self, payload: &str) -> Result<(String, Value), DecodeError> {
+        let payload = payload.trim();
+        if payload.is_empty() {
+            return Err(DecodeError::EmptyPayload);
+        }
+
         if payload.starts_with('{') {
             let env: EnvelopePayload = serde_json::from_str(payload)
                 .map_err(|e| DecodeError::MalformedXdr(e.to_string()))?;

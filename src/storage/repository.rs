@@ -28,6 +28,23 @@ pub struct SyncCheckpoint {
     pub cursor: Option<String>,
 }
 
+/// A stored `decode_error` row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DecodeErrorRow {
+    pub id: i64,
+    /// The payload as ingested, if the row has one.
+    pub raw_payload: Option<String>,
+}
+
+/// What a `decode_error` row decodes to now.
+#[derive(Debug, Clone)]
+pub struct Redecoded {
+    pub id: i64,
+    pub event_type: String,
+    /// Decoder output, as in [`DecodedEvent::data`].
+    pub data: Value,
+}
+
 impl EventRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -221,6 +238,68 @@ impl EventRepository {
 
         tx.commit().await?;
         Ok(stored)
+    }
+
+    /// Up to `limit` `decode_error` rows in `id` order, starting after `after_id`.
+    ///
+    /// Failed events are stored without topics. A row that has them is a decoded
+    /// event whose contract happens to name it `decode_error`.
+    pub async fn decode_errors_after(
+        &self,
+        after_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<DecodeErrorRow>> {
+        let rows = sqlx::query_as(
+            r#"SELECT id,
+                      CASE WHEN jsonb_typeof(data -> 'raw_payload') = 'string'
+                           THEN data ->> 'raw_payload' END AS raw_payload
+               FROM contract_events
+               WHERE event_type = 'decode_error' AND topics IS NULL
+                 AND ($1::bigint IS NULL OR id > $1)
+               ORDER BY id
+               LIMIT $2"#,
+        )
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Writes `event_type`, `topics` and `data` of rows that now decode, in one
+    /// statement, split the same way as at ingestion. Rows that are no longer
+    /// `decode_error` are skipped. Returns how many were updated.
+    pub async fn save_redecoded(&self, rows: &[Redecoded]) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut event_types = Vec::with_capacity(rows.len());
+        let mut topics_col = Vec::with_capacity(rows.len());
+        let mut data_col = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (topics, data) = split_topics(&row.data);
+            ids.push(row.id);
+            event_types.push(row.event_type.as_str());
+            topics_col.push(topics);
+            data_col.push(Json(data));
+        }
+
+        let updated = sqlx::query(
+            r#"UPDATE contract_events AS e
+               SET event_type = d.event_type, topics = d.topics, data = d.data
+               FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::jsonb[])
+                    AS d(id, event_type, topics, data)
+               WHERE e.id = d.id AND e.event_type = 'decode_error' AND e.topics IS NULL"#,
+        )
+        .bind(ids)
+        .bind(event_types)
+        .bind(topics_col)
+        .bind(data_col)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(updated)
     }
 }
 
