@@ -52,17 +52,13 @@ pub trait EventStore: Send + Sync {
 
     async fn latest_ledger(&self) -> Result<Option<i64>>;
 
-    async fn events_by_contract(
+    /// Total number of matching events and one page of them, read from the
+    /// same snapshot so the two always agree.
+    async fn events_page_by_contract(
         &self,
         contract_id: &str,
         filters: &EventFilters,
-    ) -> Result<Vec<ContractEvent>>;
-
-    async fn count_events_by_contract(
-        &self,
-        contract_id: &str,
-        filters: &EventFilters,
-    ) -> Result<i64>;
+    ) -> Result<(i64, Vec<ContractEvent>)>;
 }
 
 #[async_trait]
@@ -79,21 +75,12 @@ impl EventStore for EventRepository {
         self.get_latest_ledger().await
     }
 
-    async fn events_by_contract(
+    async fn events_page_by_contract(
         &self,
         contract_id: &str,
         filters: &EventFilters,
-    ) -> Result<Vec<ContractEvent>> {
-        self.get_events_by_contract_filtered(contract_id, filters)
-            .await
-    }
-
-    async fn count_events_by_contract(
-        &self,
-        contract_id: &str,
-        filters: &EventFilters,
-    ) -> Result<i64> {
-        self.count_events_by_contract_filtered(contract_id, filters)
+    ) -> Result<(i64, Vec<ContractEvent>)> {
+        self.events_page_by_contract_filtered(contract_id, filters)
             .await
     }
 }
@@ -273,14 +260,9 @@ async fn events_by_contract(
     }
 
     let (filters, page, page_size) = query.into_filters()?;
-    let total = state
+    let (total, events) = state
         .store
-        .count_events_by_contract(contract_id, &filters)
-        .await
-        .map_err(ApiError::Internal)?;
-    let events = state
-        .store
-        .events_by_contract(contract_id, &filters)
+        .events_page_by_contract(contract_id, &filters)
         .await
         .map_err(ApiError::Internal)?;
 
@@ -428,6 +410,7 @@ mod tests {
     };
     use chrono::{TimeZone, Utc};
     use serde_json::Value;
+    use std::sync::atomic::AtomicUsize;
     use tower::ServiceExt;
 
     /// `FakeStore` panics when asked for this contract's events.
@@ -447,6 +430,7 @@ mod tests {
         checkpoint_age: Option<Duration>,
         latest_ledger: Option<i64>,
         events: Arc<Vec<ContractEvent>>,
+        page_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -467,26 +451,21 @@ mod tests {
             Ok(self.latest_ledger)
         }
 
-        async fn events_by_contract(
+        async fn events_page_by_contract(
             &self,
             contract_id: &str,
             filters: &EventFilters,
-        ) -> Result<Vec<ContractEvent>> {
-            Ok(self
-                .filtered_events(contract_id, filters)
+        ) -> Result<(i64, Vec<ContractEvent>)> {
+            assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
+            self.page_calls.fetch_add(1, Ordering::SeqCst);
+            let matching = self.filtered_events(contract_id, filters);
+            let total = matching.len() as i64;
+            let page = matching
                 .into_iter()
                 .skip(filters.offset as usize)
                 .take(filters.limit as usize)
-                .collect())
-        }
-
-        async fn count_events_by_contract(
-            &self,
-            contract_id: &str,
-            filters: &EventFilters,
-        ) -> Result<i64> {
-            assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
-            Ok(self.filtered_events(contract_id, filters).len() as i64)
+                .collect();
+            Ok((total, page))
         }
     }
 
@@ -536,6 +515,7 @@ mod tests {
                 checkpoint_age: None,
                 latest_ledger: Some(1_001),
                 events: Arc::new(events),
+                page_calls: Arc::default(),
             }),
             ListenerStatus::default(),
             cors_origins,
@@ -654,6 +634,7 @@ mod tests {
             checkpoint_age,
             latest_ledger: Some(1_001),
             events: Arc::default(),
+            page_calls: Arc::default(),
         };
         let router = create_router_with_store(Arc::new(store), listener, &[]);
         (router, running)
@@ -721,6 +702,39 @@ mod tests {
         // Just started: an old or missing checkpoint is not a stall yet.
         assert_eq!(ingestion_state(Some(recent), Some(old)), "running");
         assert_eq!(ingestion_state(Some(recent), None), "running");
+    }
+
+    #[tokio::test]
+    async fn events_route_reads_total_and_page_with_one_store_call() {
+        let events = (1..=7)
+            .map(|seq| event(seq, "contract-a", seq, "transfer"))
+            .collect::<Vec<_>>();
+        let page_calls = Arc::new(AtomicUsize::new(0));
+        let store = FakeStore {
+            database: Database::Up,
+            checkpoint_age: None,
+            latest_ledger: Some(1_001),
+            events: Arc::new(events),
+            page_calls: page_calls.clone(),
+        };
+        let router = create_router_with_store(Arc::new(store), ListenerStatus::default(), &[]);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/events/contract-a?page=2&page_size=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["total"], 7);
+        assert_eq!(body["events"].as_array().unwrap().len(), 2);
+        // One combined call supplies both the total and the page.
+        assert_eq!(page_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
