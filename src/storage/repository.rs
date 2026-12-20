@@ -2,8 +2,8 @@ use crate::storage::models::ContractEvent;
 use crate::types::{DecodedEvent, RawEvent};
 use anyhow::Result;
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, QueryBuilder};
-use std::time::Duration;
+use sqlx::{types::Json, PgPool, Postgres, QueryBuilder};
+use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventFilters {
@@ -136,34 +136,69 @@ impl EventRepository {
         let mut tx = self.pool.begin().await?;
         let mut stored = 0;
 
-        for (raw, decoded) in events {
-            let ledger_seq = i64::try_from(raw.ledger_seq)?;
+        if !events.is_empty() {
+            let mut ledgers = BTreeMap::new();
+            let mut event_ids = Vec::with_capacity(events.len());
+            let mut ledger_seqs = Vec::with_capacity(events.len());
+            let mut tx_hashes = Vec::with_capacity(events.len());
+            let mut contract_ids = Vec::with_capacity(events.len());
+            let mut event_types = Vec::with_capacity(events.len());
+            let mut topics_col = Vec::with_capacity(events.len());
+            let mut data_col = Vec::with_capacity(events.len());
+
+            for (raw, decoded) in events {
+                let ledger_seq = i64::try_from(raw.ledger_seq)?;
+                ledgers
+                    .entry(ledger_seq)
+                    .or_insert(raw.ledger_closed_at.as_str());
+
+                let (topics, data) = split_topics(&decoded.data);
+                event_ids.push(raw.event_id.as_str());
+                ledger_seqs.push(ledger_seq);
+                tx_hashes.push(raw.tx_hash.as_str());
+                contract_ids.push(raw.contract_id.as_str());
+                event_types.push(decoded.event_type.as_str());
+                topics_col.push(topics);
+                data_col.push(Json(data));
+            }
+
+            let distinct_seqs: Vec<i64> = ledgers.keys().copied().collect();
+            let distinct_timestamps: Vec<&str> = ledgers.into_values().collect();
 
             // getEvents gives no ledger hash, so it stays NULL.
             sqlx::query(
                 r#"INSERT INTO ledgers (sequence, timestamp)
-                   VALUES ($1, $2::timestamptz)
+                   SELECT sequence, closed_at::timestamptz
+                   FROM UNNEST($1::bigint[], $2::text[]) AS l(sequence, closed_at)
                    ON CONFLICT (sequence) DO NOTHING"#,
             )
-            .bind(ledger_seq)
-            .bind(&raw.ledger_closed_at)
+            .bind(distinct_seqs)
+            .bind(distinct_timestamps)
             .execute(&mut *tx)
             .await?;
 
-            let (topics, data) = split_topics(&decoded.data);
-            stored += sqlx::query(
+            stored = sqlx::query(
                 r#"INSERT INTO contract_events
                        (event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7)
+                   SELECT event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data
+                   FROM UNNEST(
+                       $1::text[],
+                       $2::bigint[],
+                       $3::text[],
+                       $4::text[],
+                       $5::text[],
+                       $6::text[],
+                       $7::jsonb[]
+                   ) AS e(event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data)
                    ON CONFLICT (event_id) DO NOTHING"#,
             )
-            .bind(&raw.event_id)
-            .bind(ledger_seq)
-            .bind(&raw.tx_hash)
-            .bind(&raw.contract_id)
-            .bind(&decoded.event_type)
-            .bind(topics)
-            .bind(data)
+            .bind(event_ids)
+            .bind(ledger_seqs)
+            .bind(tx_hashes)
+            .bind(contract_ids)
+            .bind(event_types)
+            .bind(topics_col)
+            .bind(data_col)
             .execute(&mut *tx)
             .await?
             .rows_affected();
