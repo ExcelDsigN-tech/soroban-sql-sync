@@ -132,7 +132,7 @@ Published images are available from GHCR after a `v*` release tag:
 docker run --rm -p 3000:3000 \
   -e DATABASE_URL=postgres://postgres:password@host.docker.internal:5432/soroban_sql_sync \
   -e SOROBAN_RPC_URL=https://soroban-testnet.stellar.org \
-  -e CONTRACT_IDS=CA123456789ABCDEF \
+  -e CONTRACT_IDS=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
   ghcr.io/exceldsign-tech/soroban-sql-sync:latest
 ```
 

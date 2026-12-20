@@ -107,13 +107,7 @@ impl Config {
     }
 }
 
-fn parse_u64_var(
-    name: &str,
-    raw: Option<&str>,
-    default: u64,
-    min: u64,
-    max: u64,
-) -> Result<u64> {
+fn parse_u64_var(name: &str, raw: Option<&str>, default: u64, min: u64, max: u64) -> Result<u64> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(default);
     };
@@ -136,14 +130,14 @@ fn parse_usize_var(
     Ok(parse_u64_var(name, raw, default as u64, min as u64, max as u64)? as usize)
 }
 
-fn parse_u32_var(
-    name: &str,
-    raw: Option<&str>,
-    default: u32,
-    min: u32,
-    max: u32,
-) -> Result<u32> {
-    Ok(parse_u64_var(name, raw, u64::from(default), u64::from(min), u64::from(max))? as u32)
+fn parse_u32_var(name: &str, raw: Option<&str>, default: u32, min: u32, max: u32) -> Result<u32> {
+    Ok(parse_u64_var(
+        name,
+        raw,
+        u64::from(default),
+        u64::from(min),
+        u64::from(max),
+    )? as u32)
 }
 
 /// Parses a comma-separated list of origins. Browsers send an origin as exactly
