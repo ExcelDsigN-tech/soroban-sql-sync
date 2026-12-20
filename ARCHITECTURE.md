@@ -68,6 +68,14 @@ How values are encoded (128-bit integers as decimal strings, bytes as hex, addre
 
 `GET /health` runs `SELECT 1` with a 2 second timeout and answers 503 if it fails. Ingestion is `stopped` when the listener is not running in this process (`ListenerStatus`), `stalled` when `sync_state.updated_at` is more than 60 seconds old, and otherwise `running`.
 
+### Reading a Galexie store
+
+`FilesInRange` (`src/ingest/galexie.rs`) yields the files in ledger order. It
+reads every directory of the store once up front to find each one's first
+matching file, then lists a directory only when that file is due. Memory is
+bounded by one entry per directory with matching files plus at most 65,536 file
+names for the partition being read.
+
 ### Backfill and live ingestion
 
 The `backfill` command reads Galexie ledger-close metadata, extracts events for
