@@ -79,7 +79,7 @@ Goal: make indexed data easy to read.
 - [x] Poll interval, batch size and pool size from the environment ([#132](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/132))
 - [x] Publish the Docker image to GHCR on release tags ([#134](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/134))
 - [x] Check dependencies for security advisories in CI ([#135](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/135))
-- [ ] Replace chrono, which RustSec marks unmaintained ([#159](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/159))
+- [x] Replace chrono, which RustSec marks unmaintained ([#159](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/159))
 - [x] Sample contract in its own crate ([#16](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/16))
   - [x] Move the event emitter into its own workspace crate ([#67](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/67))
   - [x] Run CI across the whole workspace ([#68](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/68))

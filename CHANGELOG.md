@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The release profile is tuned for a server (`opt-level = 3`, unwinding panics), and a panic in a request handler returns a 500 instead of stopping the process (#35).
 - The sample event emitter is its own workspace crate, `contracts/event-emitter`, and the indexer no longer depends on `soroban-sdk` (#67, #69).
 - Update serde, chrono and the GitHub Actions dependency group (#82, #84, #85).
+- Timestamps use `time` instead of the unmaintained `chrono`, and the `RUSTSEC-2026-0543` exception is gone from `deny.toml`. Column types and the API's RFC 3339 output are unchanged. `serde-aux` is patched to `vendor/serde-aux`, the published crate without its default `chrono` feature (#212).
 - Backfill streams the range one Galexie file at a time, logs progress per file, and on failure names the `--from` ledger to resume at, so memory use no longer grows with the range (#144).
 
 ### Fixed
