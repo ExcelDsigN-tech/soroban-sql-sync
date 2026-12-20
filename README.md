@@ -7,7 +7,7 @@ A small, self-hosted Soroban event indexer written in Rust.
 Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
 
 > **Status: early development.** The pipeline runs end to end: the listener reads events from the RPC, decodes them, stores them in PostgreSQL without duplicates, and the REST API serves them.
-> Known gap: events with newer address types are stored as `decode_error` until the XDR upgrade ([#32](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/32)). See [ROADMAP.md](./ROADMAP.md).
+> Events an older version stored as `decode_error` can be decoded again with [`redecode`](#re-decoding-stored-events). See [ROADMAP.md](./ROADMAP.md).
 
 ## Why
 
@@ -102,6 +102,34 @@ does no harm.
 Backfilled events get the same IDs `getEvents` gives them. This covers
 protocol 23 fee and refund events (`BeforeAllTxs`, `AfterTx` and `AfterAllTxs`)
 and events from pre-protocol-23 `TransactionMeta` V3 ledgers.
+
+## Re-decoding stored events
+
+An event the decoder cannot read is stored with `event_type = 'decode_error'`,
+and its original payload is kept in `data.raw_payload`. After an upgrade that
+teaches the decoder new types, decode those rows again:
+
+```bash
+cargo run -- redecode                         # from source
+docker compose run --rm app redecode          # with Docker Compose
+```
+
+It needs the same environment as the service (`DATABASE_URL`, `SOROBAN_RPC_URL`
+and `CONTRACT_IDS`), applies pending migrations, and covers every contract in the
+database. The RPC is not contacted.
+
+The command reads the rows in batches of 500. Rows that now decode get the
+`event_type`, `topics` and `data` they would have had at ingestion. Rows that
+still fail are left as they are, and each one is logged with its `id` and the
+reason. It ends with a count of both:
+
+```text
+redecode finished: 42 fixed, 3 still failing
+```
+
+Each batch is saved before the next is read, so an interrupted run can simply be
+started again. Running it twice changes nothing the second time, and it is safe
+while the service is running.
 
 ## Stack
 

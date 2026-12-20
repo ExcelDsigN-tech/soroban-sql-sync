@@ -40,6 +40,7 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 | `src/types.rs` | Types shared between modules: `RawEvent`, `DecodedEvent`, and the API response shapes |
 | `src/ingest/listener.rs` | `EventListener`: polls `getEvents`, filters to the configured contracts, saves a checkpoint, retries with exponential backoff |
 | `src/ingest/decoder.rs` | `XdrDecoder`: turns a `RawEvent`'s base64 XDR into JSON. `scval_to_json` maps each `ScVal` type |
+| `src/ingest/redecode.rs` | The `redecode` command: decodes stored `decode_error` rows again |
 | `src/storage/models.rs` | Row structs for the three tables |
 | `src/storage/repository.rs` | `EventRepository`: `store_events` for ingestion, and the read queries the API uses, with filters built by `QueryBuilder` |
 | `src/api/handlers.rs` | Router, `/health`, `/events/{contract_id}`, query validation, CORS, panic and correlation-id middleware |
@@ -77,6 +78,10 @@ ledger/transaction/operation/event position, and the database conflict rule
 makes replaying a range idempotent. Backfill does not update `sync_state`, so it
 cannot move or overwrite the live listener checkpoint.
 
+### Re-decoding
+
+The `redecode` command (`src/ingest/redecode.rs`) walks the `decode_error` rows once in `id` order, 500 at a time, and runs each `data.raw_payload` through the current decoder. Paging by `id` instead of re-querying from the start means rows that still fail cannot be read in a loop. Rows that decode are updated with the same topics/value split as at ingestion; the others are not written to.
+
 ## Database
 
 Defined in `migrations/`; documented in [migrations/README.md](./migrations/README.md).
@@ -89,7 +94,7 @@ Defined in `migrations/`; documented in [migrations/README.md](./migrations/READ
 ## Design decisions
 
 - **One binary, one database.** The goal is a self-hosted indexer with as little setup as possible: no queue, no cache, no second service.
-- **Decode failures are data, not errors.** Losing a whole batch to one unexpected `ScVal` is worse than storing a `decode_error` row that can be reprocessed later.
+- **Decode failures are data, not errors.** Losing a whole batch to one unexpected `ScVal` is worse than storing a `decode_error` row that can be reprocessed later with `redecode`.
 - **Store JSON, not columns per event type.** Contracts define their own events, so the schema cannot know their fields. `JSONB` keeps them queryable with plain SQL.
 - **The API depends on a trait, not on sqlx.** This keeps route tests fast and database-free.
 
