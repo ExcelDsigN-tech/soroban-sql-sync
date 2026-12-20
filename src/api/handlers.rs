@@ -426,8 +426,8 @@ mod tests {
         body::{self, Body},
         http::Request,
     };
-    use chrono::{TimeZone, Utc};
     use serde_json::Value;
+    use time::macros::datetime;
     use tower::ServiceExt;
 
     /// `FakeStore` panics when asked for this contract's events.
@@ -551,7 +551,7 @@ mod tests {
             event_type: Some(event_type.to_string()),
             topics: Some("[\"transfer\"]".to_string()),
             data: Some(serde_json::json!({ "amount": id })),
-            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            created_at: datetime!(2026-01-01 00:00 UTC),
         }
     }
 
@@ -749,6 +749,7 @@ mod tests {
         assert_eq!(body["page"], 3);
         assert_eq!(body["page_size"], 500);
         assert_eq!(body["events"].as_array().unwrap().len(), 1);
+        assert_eq!(body["events"][0]["created_at"], "2026-01-01T00:00:00Z");
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ mod config;
 mod ingest;
 mod metrics;
 mod storage;
+mod timestamps;
 mod types;
 
 // With `panic = "abort"`, a panic in one request handler would kill the whole

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ContractEvent {
@@ -9,5 +10,6 @@ pub struct ContractEvent {
     pub event_type: Option<String>,
     pub topics: Option<String>,
     pub data: Option<serde_json::Value>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::timestamps")]
+    pub created_at: OffsetDateTime,
 }
