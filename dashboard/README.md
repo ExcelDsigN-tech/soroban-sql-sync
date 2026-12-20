@@ -1,8 +1,8 @@
 # Dashboard
 
 A web dashboard for the indexer: Vite, React, TypeScript and Tailwind CSS. It
-reads the indexer's REST API and shows its health. The events table, auto-refresh
-and CI build follow in #73, #74 and #75.
+reads the indexer's REST API and shows its health and recent events. Both
+refresh automatically on the selected 5 to 10 second interval.
 
 ## Requirements
 
@@ -78,7 +78,8 @@ npm run typecheck
   `page` and `page_size`.
 - Separate loading, empty ("No events indexed for this contract yet") and
   error states; the error state shows the API's message and a Try again
-  button. A request that a newer one replaced is cancelled.
+  button. Background refreshes keep the current table and page visible. A
+  request that a newer one replaced is cancelled.
 
 ## Layout
 
