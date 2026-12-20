@@ -58,7 +58,7 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 5. **Failures.** RPC errors back off exponentially from 1 to 30 seconds and the loop continues. `decode_non_fatal` never fails: an event it cannot decode becomes `event_type = "decode_error"` with the error and the raw payload, so one bad event cannot stop ingestion.
 6. **Write.** `EventRepository::store_batch` writes the batch and the checkpoint in one transaction: a `ledgers` row per ledger (sequence and close time; `getEvents` gives no hash, so it stays null), then each event keyed by its RPC event id with `ON CONFLICT DO NOTHING`. Topics go to `topics` as a JSON array and the value to `data`. If the write fails, the checkpoint is not saved and the batch is fetched again; events already stored are skipped.
 
-How values are encoded (128-bit integers as decimal strings, bytes as hex, addresses as strkeys) is specified in [docs/event-schema.md](./docs/event-schema.md).
+How values are encoded (64-bit and 128-bit integers as decimal strings, bytes as hex, addresses as strkeys) is specified in [docs/event-schema.md](./docs/event-schema.md).
 
 ## Read path
 
