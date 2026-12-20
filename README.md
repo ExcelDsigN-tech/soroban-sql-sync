@@ -126,6 +126,16 @@ curl http://127.0.0.1:3000/health
 
 This starts PostgreSQL 17 and the indexer, which applies the migrations. The first build compiles every dependency and takes several minutes.
 
+Published images are available from GHCR after a `v*` release tag:
+
+```bash
+docker run --rm -p 3000:3000 \
+  -e DATABASE_URL=postgres://postgres:password@host.docker.internal:5432/soroban_sql_sync \
+  -e SOROBAN_RPC_URL=https://soroban-testnet.stellar.org \
+  -e CONTRACT_IDS=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
+  ghcr.io/exceldsign-tech/soroban-sql-sync:latest
+```
+
 The app reads `.env`, except for `DATABASE_URL` and `API_ADDR`, which Compose sets itself. Compose also reads these optional settings from `.env`:
 
 | Variable | Default | Description |
@@ -175,17 +185,20 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 |----------|----------|---------|--------|---------|
 | `DATABASE_URL` | Yes | — | PostgreSQL connection URL | `postgres://postgres:password@localhost:5432/soroban_sql_sync` |
 | `SOROBAN_RPC_URL` | Yes | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
-| `CONTRACT_IDS` | Yes | — | Comma-separated contract IDs; whitespace is trimmed and empty entries are dropped | `CA123456789ABCDEF,CA987654321FEDCBA` |
+| `CONTRACT_IDS` | Yes | — | Comma-separated `C...` contract strkeys; whitespace is trimmed and empty entries are dropped | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
 | `API_ADDR` | No | `127.0.0.1:3000` | Socket address, `host:port` | `0.0.0.0:3000` |
 | `CORS_ALLOWED_ORIGINS` | No | empty (no CORS headers) | Comma-separated browser origins, each `scheme://host[:port]` without a path, trailing slash or wildcard | `http://localhost:5173,https://dashboard.example.com` |
 | `GALEXIE_DIR` | No | — | Root of a SEP-54 Galexie store (`.xdr.zst` files) | `/data/ledger-meta-store/data` |
-| `RUST_LOG` | No | — | `tracing` filter level | `info` |
+| `POLL_INTERVAL_MS` | No | `5000` | Listener poll interval in milliseconds; must be at least 1 | `1500` |
+| `RPC_BATCH_LIMIT` | No | `100` | `getEvents` page size, 1 to 10000 | `250` |
+| `DATABASE_MAX_CONNECTIONS` | No | `10` | PostgreSQL pool size; must be at least 2 | `4` |
+| `RUST_LOG` | No | `info` | `tracing` filter level | `info` |
 
-A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
+A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. Each contract ID must be a `C...` strkey, or start-up fails with a message that names the bad value. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
 
 Soroban RPC allows at most five contract IDs in each `getEvents` filter. The listener automatically splits larger `CONTRACT_IDS` lists into multiple requests and merges their results while paging with a shared event cursor.
 
-`RUST_LOG` is listed for completeness: it is present in `.env.example`, but it has no effect until [#34](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/34) is fixed.
+`RUST_LOG` is active. When it is unset, logs default to the `info` level.
 
 ### Checks
 
@@ -301,7 +314,7 @@ Error responses use a consistent JSON shape:
 }
 ```
 
-Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs.
+Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs. The value is accepted only when it is 1 to 128 characters of `[A-Za-z0-9._-]`; any other value is ignored and a new id is generated.
 
 ### Calling the API from a browser
 

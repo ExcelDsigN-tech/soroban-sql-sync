@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
 
     // Initialize database connection pool
     let db_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(config.database_max_connections)
         .connect(&config.database_url)
         .await?;
 
@@ -89,7 +89,9 @@ async fn main() -> Result<()> {
 
     let event_listener = ingest::EventListener::new(config.clone())
         .with_pool(db_pool.clone())
-        .with_status(listener_status);
+        .with_status(listener_status)
+        .with_poll_interval(std::time::Duration::from_millis(config.poll_interval_ms))
+        .with_batch_limit(config.rpc_batch_limit);
     let ingestion = async {
         event_listener
             .run(shutdown_requested(shutdown_rx.clone()))
