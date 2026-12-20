@@ -132,6 +132,20 @@ paths:
               example:
                 error: An internal server error occurred
                 code: internal_error
+        '503':
+          description: >-
+            The database did not answer within `EVENTS_QUERY_TIMEOUT_MS`, which
+            covers the count and page queries together.
+          headers:
+            x-correlation-id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: The query took too long; narrow the filters or try again later
+                code: timeout
   /metrics:
     get:
       operationId: getMetrics
@@ -244,4 +258,4 @@ components:
           description: Message safe to show to people.
         code:
           type: string
-          enum: [bad_request, not_found, internal_error]
+          enum: [bad_request, not_found, internal_error, timeout]
