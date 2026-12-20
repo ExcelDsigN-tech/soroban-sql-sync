@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Breaking output change:** 64-bit integer `ScVal`s (`U64`, `I64`, `Timepoint`, `Duration`) are stored in `data` as decimal strings instead of JSON numbers, so values above 2^53 are not rounded by JSON parsers (#204).
+- `GET /events/{contract_id}` reads `total` and the page in one read-only `REPEATABLE READ` transaction, so they always agree (#189).
+- README no longer says events are stored in `transaction_meta` (#199).
 - `GET /health` checks the database and the listener instead of returning fixed values, and answers 503 when the database is unavailable (#23).
 - The listener pages `getEvents` with the RPC cursor, so a ledger with more events than one page is read completely, including across restarts (#65).
 - The first `startLedger` is clamped to the RPC's ledger range. An empty poll no longer fails the next one, and a checkpoint older than the retention window resumes from the oldest ledger with a warning (#66).
