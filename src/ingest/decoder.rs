@@ -138,6 +138,9 @@ pub fn scval_to_json(val: &ScVal) -> Result<Value, DecodeError> {
         ScVal::Duration(dur) => Ok(json!(dur.0)),
         ScVal::U128(parts) => Ok(Value::String(u128_from_parts(parts).to_string())),
         ScVal::I128(parts) => Ok(Value::String(i128_from_parts(parts).to_string())),
+        // stellar-xdr prints the 256-bit parts as exact decimal integers.
+        ScVal::U256(parts) => Ok(Value::String(parts.to_string())),
+        ScVal::I256(parts) => Ok(Value::String(parts.to_string())),
         ScVal::Symbol(sym) => Ok(Value::String(sym.to_utf8_string_lossy())),
         ScVal::String(s) => Ok(Value::String(s.to_utf8_string_lossy())),
         ScVal::Bytes(bytes) => Ok(Value::String(bytes_to_hex(bytes.as_slice()))),
@@ -208,8 +211,8 @@ impl Default for XdrDecoder {
 mod tests {
     use super::*;
     use stellar_xdr::{
-        ClaimableBalanceId, ContractId, Hash, MuxedEd25519Account, PoolId, ScAddress, ScBytes,
-        ScSymbol, ScVec, Uint256, VecM, WriteXdr,
+        ClaimableBalanceId, ContractId, Hash, Int256Parts, MuxedEd25519Account, PoolId, ScAddress,
+        ScBytes, ScSymbol, ScVec, UInt256Parts, Uint256, VecM, WriteXdr,
     };
 
     #[test]
@@ -345,5 +348,104 @@ mod tests {
         assert_eq!(decoded.ledger_seq, 42);
         // other tests decode in parallel, so check the counter moved rather than by how much
         assert!(crate::metrics::METRICS.decode_errors() > before);
+    }
+
+    /// Decodes a value after a round trip through base64 XDR, as the listener delivers it.
+    fn decode_over_xdr(value: ScVal) -> Value {
+        let b64 = value.to_xdr_base64(Limits::none()).unwrap();
+        scval_to_json(&ScVal::from_xdr_base64(&b64, Limits::none()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn u256_decodes_to_an_exact_decimal_string() {
+        const MAX: u64 = u64::MAX;
+        // (hi_hi, hi_lo, lo_hi, lo_lo); expected values computed independently.
+        let cases = [
+            ((0, 0, 0, 0), "0"),
+            ((0, 0, 0, 1), "1"),
+            ((0, 0, 0, MAX), "18446744073709551615"), // 2^64 - 1
+            ((0, 0, 1, 0), "18446744073709551616"),   // 2^64
+            ((0, 0, MAX, MAX), "340282366920938463463374607431768211455"),
+            ((0, 1, 0, 0), "340282366920938463463374607431768211456"),
+            (
+                (0, MAX, MAX, MAX),
+                "6277101735386680763835789423207666416102355444464034512895",
+            ),
+            (
+                (1, 0, 0, 0),
+                "6277101735386680763835789423207666416102355444464034512896",
+            ),
+            (
+                (1, 2, 3, 4),
+                "6277101735386680764516354157049543343084444891548699590660",
+            ),
+            (
+                (MAX, MAX, MAX, MAX),
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            ),
+        ];
+        for ((hi_hi, hi_lo, lo_hi, lo_lo), expected) in cases {
+            let value = ScVal::U256(UInt256Parts {
+                hi_hi,
+                hi_lo,
+                lo_hi,
+                lo_lo,
+            });
+            assert_eq!(decode_over_xdr(value), json!(expected));
+        }
+    }
+
+    #[test]
+    fn i256_decodes_to_an_exact_decimal_string() {
+        const MAX: u64 = u64::MAX;
+        let cases = [
+            ((0, 0, 0, 0), "0"),
+            ((0, 0, 0, 1), "1"),
+            ((-1, MAX, MAX, MAX), "-1"),
+            ((0, 0, 0, MAX), "18446744073709551615"), // 2^64 - 1
+            ((0, 0, 1, 0), "18446744073709551616"),   // 2^64
+            ((-1, MAX, MAX, 0), "-18446744073709551616"), // -2^64
+            ((-1, MAX, MAX - 1, MAX), "-18446744073709551617"), // -2^64 - 1
+            ((0, 0, MAX, MAX), "340282366920938463463374607431768211455"),
+            ((0, 1, 0, 0), "340282366920938463463374607431768211456"),
+            ((-1, MAX, 0, 0), "-340282366920938463463374607431768211456"),
+            (
+                (-1, MAX - 1, MAX, MAX),
+                "-340282366920938463463374607431768211457",
+            ),
+            (
+                (0, MAX, MAX, MAX),
+                "6277101735386680763835789423207666416102355444464034512895",
+            ),
+            (
+                (1, 0, 0, 0),
+                "6277101735386680763835789423207666416102355444464034512896",
+            ),
+            (
+                (-1, 0, 0, 0),
+                "-6277101735386680763835789423207666416102355444464034512896",
+            ),
+            (
+                (-2, MAX, MAX, MAX),
+                "-6277101735386680763835789423207666416102355444464034512897",
+            ),
+            (
+                (i64::MAX, MAX, MAX, MAX),
+                "57896044618658097711785492504343953926634992332820282019728792003956564819967",
+            ),
+            (
+                (i64::MIN, 0, 0, 0),
+                "-57896044618658097711785492504343953926634992332820282019728792003956564819968",
+            ),
+        ];
+        for ((hi_hi, hi_lo, lo_hi, lo_lo), expected) in cases {
+            let value = ScVal::I256(Int256Parts {
+                hi_hi,
+                hi_lo,
+                lo_hi,
+                lo_lo,
+            });
+            assert_eq!(decode_over_xdr(value), json!(expected));
+        }
     }
 }
