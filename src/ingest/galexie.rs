@@ -17,10 +17,6 @@ impl GalexieStore {
         Self { root: root.into() }
     }
 
-    pub fn from_config(config: &crate::config::Config) -> Option<Self> {
-        config.galexie_dir.clone().map(Self::new)
-    }
-
     /// The store's ledger files that overlap the inclusive range, ordered by
     /// first ledger. Only file names are read; nothing is decompressed.
     pub fn files_in_range(&self, from: u32, to: u32) -> Result<Vec<LedgerFile>> {
@@ -37,6 +33,7 @@ impl GalexieStore {
     ///
     /// This holds the whole range in memory. Backfill streams it instead,
     /// with [`files_in_range`](Self::files_in_range) and [`read_file`].
+    #[cfg(test)]
     pub fn read_range(&self, from: u32, to: u32) -> Result<Vec<(u32, LedgerCloseMeta)>> {
         let mut ledgers = Vec::new();
         for file in self.files_in_range(from, to)? {

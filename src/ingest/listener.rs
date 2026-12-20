@@ -164,6 +164,7 @@ pub struct ListenerState {
 }
 
 impl ListenerState {
+    #[cfg(test)]
     pub fn checkpoint(&self) -> Option<&SyncCheckpoint> {
         self.checkpoint.as_ref()
     }
@@ -247,11 +248,7 @@ impl EventListener {
         self
     }
 
-    pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
-        self.poll_interval = poll_interval;
-        self
-    }
-
+    #[cfg(test)]
     pub fn with_batch_limit(mut self, batch_limit: usize) -> Self {
         self.batch_limit = batch_limit.max(1);
         self

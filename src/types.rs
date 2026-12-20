@@ -30,11 +30,3 @@ pub struct HealthResponse {
     pub ingestion: String,
     pub latest_ledger: Option<u64>,
 }
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct EventsResponse {
-    pub events: Vec<DecodedEvent>,
-    pub total: u64,
-    pub page: u64,
-    pub page_size: u64,
-}

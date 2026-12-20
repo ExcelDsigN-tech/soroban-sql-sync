@@ -33,22 +33,6 @@ impl EventRepository {
         Self { pool }
     }
 
-    pub async fn get_events_by_contract(
-        &self,
-        contract_id: &str,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<ContractEvent>> {
-        let filters = EventFilters {
-            limit,
-            offset,
-            ..EventFilters::default()
-        };
-
-        self.get_events_by_contract_filtered(contract_id, &filters)
-            .await
-    }
-
     pub async fn get_events_by_contract_filtered(
         &self,
         contract_id: &str,
