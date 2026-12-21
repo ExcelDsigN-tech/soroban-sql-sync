@@ -2,7 +2,7 @@ use crate::{
     api::errors::ApiError,
     ingest::ListenerStatus,
     metrics::METRICS,
-    storage::{ContractEvent, EventFilters, EventRepository, QueryPhaseTracker},
+    storage::{ContractEvent, EventFilters, EventRepository, QueryPhaseTracker, QueryTimeoutError},
     types::HealthResponse,
 };
 use anyhow::Result;
@@ -53,12 +53,14 @@ pub trait EventStore: Send + Sync {
     async fn latest_ledger(&self) -> Result<Option<i64>>;
 
     /// Total number of matching events and one page of them, read from the
-    /// same snapshot so the two always agree. When `phase` is provided, the
-    /// store records whether the `count` or `page` sub-query is in flight.
+    /// same snapshot so the two always agree, bounded by `timeout`. When
+    /// `phase` is provided, the store records whether the `count` or `page`
+    /// sub-query is in flight.
     async fn events_page_by_contract(
         &self,
         contract_id: &str,
         filters: &EventFilters,
+        timeout: Duration,
         phase: Option<&QueryPhaseTracker>,
     ) -> Result<(i64, Vec<ContractEvent>)>;
 }
@@ -81,10 +83,16 @@ impl EventStore for EventRepository {
         &self,
         contract_id: &str,
         filters: &EventFilters,
+        timeout: Duration,
         phase: Option<&QueryPhaseTracker>,
     ) -> Result<(i64, Vec<ContractEvent>)> {
-        self.events_page_by_contract_filtered_tracked(contract_id, filters, phase)
-            .await
+        self.events_page_by_contract_filtered_with_timeout(
+            contract_id,
+            filters,
+            Some(timeout),
+            phase,
+        )
+        .await
     }
 }
 
@@ -288,21 +296,34 @@ async fn events_by_contract(
     }
 
     let (filters, page, page_size) = query.into_filters()?;
-    // One deadline for the combined snapshot, so the setting is the longest a
-    // client waits. Track which sub-query was running so a timeout can point
-    // the client at the right thing to narrow (#237).
+    // One deadline for the combined snapshot, enforced both in PostgreSQL
+    // (`statement_timeout`) and on the Rust future so a timed-out request
+    // cancels database work as well as the client response. Track which
+    // sub-query was running so a timeout can point the client at the right
+    // thing to narrow.
     let phase = QueryPhaseTracker::default();
-    let (total, events) = tokio::time::timeout(
+    let result = tokio::time::timeout(
         state.events_query_timeout,
-        state
-            .store
-            .events_page_by_contract(contract_id, &filters, Some(&phase)),
+        state.store.events_page_by_contract(
+            contract_id,
+            &filters,
+            state.events_query_timeout,
+            Some(&phase),
+        ),
     )
     .await
-    .map_err(|_| {
-        let timed_out = phase.current().as_str();
-        ApiError::TimeoutInPhase(state.events_query_timeout, timed_out)
-    })??;
+    .map_err(|_| ApiError::TimeoutInPhase(state.events_query_timeout, phase.current().as_str()))?;
+
+    let (total, events) = match result {
+        Ok(page) => page,
+        Err(err) if err.downcast_ref::<QueryTimeoutError>().is_some() => {
+            return Err(ApiError::TimeoutInPhase(
+                state.events_query_timeout,
+                phase.current().as_str(),
+            ));
+        }
+        Err(err) => return Err(ApiError::Internal(err)),
+    };
 
     Ok(Json(EventListResponse {
         contract_id: contract_id.to_string(),
@@ -461,6 +482,9 @@ mod tests {
     /// `FakeStore` answers the count for this contract, but never the page.
     const HANGING_PAGE_CONTRACT: &str = "contract-page-hangs";
 
+    /// `FakeStore` simulates PostgreSQL canceling the query via `statement_timeout`.
+    const PG_TIMEOUT_CONTRACT: &str = "contract-pg-timeout";
+
     /// `FakeStore` takes `SLOW_QUERY * 2` for the combined read on this contract.
     const SLOW_CONTRACT: &str = "contract-slow";
     const SLOW_QUERY: Duration = Duration::from_secs(2);
@@ -506,6 +530,7 @@ mod tests {
             &self,
             contract_id: &str,
             filters: &EventFilters,
+            _timeout: Duration,
             phase: Option<&QueryPhaseTracker>,
         ) -> Result<(i64, Vec<ContractEvent>)> {
             assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
@@ -521,6 +546,12 @@ mod tests {
                         phase.set(QueryPhase::Page);
                     }
                     std::future::pending().await
+                }
+                PG_TIMEOUT_CONTRACT => {
+                    if let Some(phase) = phase {
+                        phase.set(QueryPhase::Count);
+                    }
+                    return Err(anyhow::Error::new(QueryTimeoutError));
                 }
                 SLOW_CONTRACT => {
                     if let Some(phase) = phase {
@@ -1150,5 +1181,65 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_route_returns_503_timeout_when_postgres_cancels_query() {
+        let timeout = Duration::from_secs(30);
+        let (response, elapsed) = timed_get_events(PG_TIMEOUT_CONTRACT, timeout).await;
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "server-side statement_timeout should return immediately without waiting for tokio timeout: {elapsed:?}"
+        );
+        assert_timed_out_in_phase(response, "count").await;
+    }
+
+    #[tokio::test]
+    async fn events_route_forwards_timeout_budget_to_store() {
+        struct RecordingStore(Arc<std::sync::Mutex<Option<Duration>>>);
+
+        #[async_trait]
+        impl EventStore for RecordingStore {
+            async fn ping(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn checkpoint_age(&self) -> Result<Option<Duration>> {
+                Ok(None)
+            }
+            async fn latest_ledger(&self) -> Result<Option<i64>> {
+                Ok(Some(1))
+            }
+            async fn events_page_by_contract(
+                &self,
+                _contract_id: &str,
+                _filters: &EventFilters,
+                timeout: Duration,
+                _phase: Option<&QueryPhaseTracker>,
+            ) -> Result<(i64, Vec<ContractEvent>)> {
+                *self.0.lock().unwrap() = Some(timeout);
+                Ok((0, vec![]))
+            }
+        }
+
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let budget = Duration::from_millis(4_321);
+        let router = create_router_with_store(
+            Arc::new(RecordingStore(Arc::clone(&recorded))),
+            ListenerStatus::default(),
+            &[],
+            budget,
+        );
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/events/contract-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*recorded.lock().unwrap(), Some(budget));
     }
 }

@@ -104,6 +104,22 @@ export function HealthWidget({ state, onRefresh }: HealthWidgetProps) {
 
       {state.kind === 'ready' && (
         <>
+          {state.refreshError && (
+            <div
+              role="alert"
+              data-testid="health-refresh-error"
+              className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"
+            >
+              <p className="break-words">Could not refresh indexer health: {state.refreshError}</p>
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="shrink-0 font-medium underline"
+              >
+                Try again
+              </button>
+            </div>
+          )}
           <dl className="mt-4 divide-y divide-slate-100 text-sm">
             <div className="flex items-center justify-between py-2">
               <dt className="text-slate-600">Status</dt>

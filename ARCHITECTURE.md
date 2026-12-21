@@ -84,7 +84,11 @@ the configured contracts, and sends them through the same `EventRepository`
 insert path as RPC ingestion. Event IDs are deterministic for their
 ledger/transaction/operation/event position, and the database conflict rule
 makes replaying a range idempotent. Backfill does not update `sync_state`, so it
-cannot move or overwrite the live listener checkpoint.
+cannot move or overwrite the live listener checkpoint. Because `FilesInRange`
+surveys the directory tree once per iteration, `backfill_range` runs follow-up
+passes over `next_expected..=to` whenever a pass processes at least one file so
+tail files added during a run are picked up; files added behind `next_expected`
+require a targeted rerun.
 
 ### Re-decoding
 
