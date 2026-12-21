@@ -13,9 +13,10 @@ pub enum ApiError {
     BadRequest(String),
     #[error("Internal server error: {0}")]
     Internal(#[from] anyhow::Error),
-    /// The database did not answer within the configured deadline.
-    #[error("the database did not answer within {0:?}")]
-    Timeout(Duration),
+    /// The deadline expired while running a named sub-query (#237). `phase`
+    /// tells clients which part to narrow: `count` or `page`.
+    #[error("the {1} query did not answer within {0:?}")]
+    TimeoutInPhase(Duration, &'static str),
 }
 
 #[derive(Debug, Serialize)]
@@ -38,12 +39,14 @@ impl IntoResponse for ApiError {
                     "An internal server error occurred".to_string(),
                 )
             }
-            ApiError::Timeout(_) => {
+            ApiError::TimeoutInPhase(_, phase) => {
                 tracing::warn!("{self}");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "timeout",
-                    "The query took too long; narrow the filters or try again later".to_string(),
+                    format!(
+                        "The {phase} query took too long; narrow the filters or reduce page_size and try again"
+                    ),
                 )
             }
         };
@@ -56,5 +59,21 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_timeout_names_the_sub_query() {
+        let count = ApiError::TimeoutInPhase(Duration::from_secs(2), "count");
+        assert_eq!(
+            count.to_string(),
+            "the count query did not answer within 2s"
+        );
+        let page = ApiError::TimeoutInPhase(Duration::from_secs(2), "page");
+        assert_eq!(page.to_string(), "the page query did not answer within 2s");
     }
 }
