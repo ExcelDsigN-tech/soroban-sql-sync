@@ -1137,6 +1137,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_route_rejects_negative_page_and_ledger_bounds() {
+        for query in ["page=-1", "from_ledger=-5", "to_ledger=-1"] {
+            let response = get_events_status(test_router(vec![]), query).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            let body = json_body(response).await;
+            assert_eq!(body["code"], "bad_request");
+        }
+    }
+
+    #[tokio::test]
     async fn events_route_rejects_a_ledger_range_that_runs_backwards() {
         let response = get_events_status(test_router(vec![]), "from_ledger=20&to_ledger=10").await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
