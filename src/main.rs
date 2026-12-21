@@ -74,6 +74,10 @@ async fn main() -> Result<()> {
 
     info!("Database migrations completed successfully");
 
+    if let Err(err) = storage::check_composite_index_usage(&db_pool).await {
+        tracing::warn!(error = %err, "Failed to query composite index usage stats");
+    }
+
     // SIGINT or SIGTERM flips this once; the API and the listener both watch it.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
