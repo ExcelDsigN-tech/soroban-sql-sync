@@ -249,7 +249,19 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
             );
         }
         Ok(Err(error)) => error,
-        Err(_) => anyhow::anyhow!("no answer within {HEALTH_DB_TIMEOUT:?}"),
+        // #231: a timeout or transient ping failure is not an unreachable
+        // database. Stored events are still served, so report degraded 200.
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(HealthResponse {
+                    status: "degraded".to_string(),
+                    database: "slow".to_string(),
+                    ingestion: ingestion_state(running_for, None).to_string(),
+                    latest_ledger: None,
+                }),
+            )
+        }
     };
 
     tracing::error!("health check: database unavailable: {error:#}");

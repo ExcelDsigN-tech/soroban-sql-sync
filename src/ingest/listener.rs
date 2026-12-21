@@ -518,7 +518,7 @@ impl EventListener {
                             attempt = consecutive_failures,
                             backoff_ms = delay.as_millis() as u64,
                             error = %format_args!("{err:#}"),
-                            "Transient Soroban RPC poll failure; retrying after backoff"
+                            "Poll failed; retrying after backoff (check whether the source is RPC or storage before treating as transient)"
                         );
                         delay
                     }
