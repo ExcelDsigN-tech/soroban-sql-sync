@@ -321,6 +321,14 @@ fn parse_cors_origins(list: &str) -> Result<Vec<HeaderValue>> {
                 .strip_prefix("https://")
                 .or_else(|| origin.strip_prefix("http://"))
                 .unwrap_or_default();
+            // A browser sends `scheme://host[:port]`; anything before an `@` in
+            // the host is userinfo (e.g. `user:pass@`), never part of an origin.
+            if host.contains('@') {
+                bail!(
+                    "CORS_ALLOWED_ORIGINS: {origin:?} contains authentication information; \
+                     use scheme://host[:port] without userinfo, e.g. http://localhost:5173"
+                );
+            }
             if host.is_empty() || host.contains(|c: char| c.is_whitespace() || "/?#@*".contains(c))
             {
                 bail!(
@@ -616,6 +624,28 @@ mod tests {
             let err = parse_cors_origins(bad).unwrap_err().to_string();
             assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn cors_origins_with_authentication_info_are_rejected() {
+        for bad in [
+            "http://user:pass@localhost:5173",
+            "https://user:pass@example.com",
+            "http://user@localhost:5173",
+            "http://user:pass@localhost",
+        ] {
+            let err = parse_cors_origins(bad).unwrap_err().to_string();
+            assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad}: {err}");
+            assert!(err.contains("authentication information"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn typical_cors_origins_are_accepted() {
+        assert_eq!(
+            parse_cors_origins("http://localhost:5173, https://app.example.com").unwrap(),
+            ["http://localhost:5173", "https://app.example.com"]
+        );
     }
 
     #[test]
