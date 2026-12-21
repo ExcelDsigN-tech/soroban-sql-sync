@@ -4,7 +4,7 @@ import { fetchHealth, type Health } from './api';
 export type HealthState =
   | { kind: 'loading' }
   | { kind: 'error'; message: string }
-  | { kind: 'ready'; health: Health; checkedAt: Date };
+  | { kind: 'ready'; health: Health; checkedAt: Date; refreshError?: string };
 
 /**
  * Loads `GET /health` on mount, whenever `refresh` is called, and every
@@ -29,10 +29,8 @@ export function useHealth(intervalMs?: number): { state: HealthState; refresh: (
       },
       (error: unknown) => {
         if (controller.signal.aborted) return;
-        setState({
-          kind: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        });
+        const message = error instanceof Error ? error.message : String(error);
+        setState((cur) => (!showLoading && cur.kind === 'ready' ? { ...cur, refreshError: message } : { kind: 'error', message }));
       },
     );
   }, []);

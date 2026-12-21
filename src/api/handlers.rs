@@ -2,7 +2,7 @@ use crate::{
     api::errors::ApiError,
     ingest::ListenerStatus,
     metrics::METRICS,
-    storage::{ContractEvent, EventFilters, EventRepository},
+    storage::{ContractEvent, EventFilters, EventRepository, QueryTimeoutError},
     types::HealthResponse,
 };
 use anyhow::Result;
@@ -53,11 +53,12 @@ pub trait EventStore: Send + Sync {
     async fn latest_ledger(&self) -> Result<Option<i64>>;
 
     /// Total number of matching events and one page of them, read from the
-    /// same snapshot so the two always agree.
+    /// same snapshot so the two always agree, bounded by `timeout`.
     async fn events_page_by_contract(
         &self,
         contract_id: &str,
         filters: &EventFilters,
+        timeout: Duration,
     ) -> Result<(i64, Vec<ContractEvent>)>;
 }
 
@@ -79,8 +80,9 @@ impl EventStore for EventRepository {
         &self,
         contract_id: &str,
         filters: &EventFilters,
+        timeout: Duration,
     ) -> Result<(i64, Vec<ContractEvent>)> {
-        self.events_page_by_contract_filtered(contract_id, filters)
+        self.events_page_by_contract_filtered_with_timeout(contract_id, filters, Some(timeout))
             .await
     }
 }
@@ -285,14 +287,27 @@ async fn events_by_contract(
     }
 
     let (filters, page, page_size) = query.into_filters()?;
-    // One deadline for the combined snapshot, so the setting is the longest a
-    // client waits.
-    let (total, events) = tokio::time::timeout(
+    // One deadline for the combined snapshot, enforced both in PostgreSQL
+    // (`statement_timeout`) and on the Rust future so a timed-out request
+    // cancels database work as well as the client response.
+    let result = tokio::time::timeout(
         state.events_query_timeout,
-        state.store.events_page_by_contract(contract_id, &filters),
+        state.store.events_page_by_contract(
+            contract_id,
+            &filters,
+            state.events_query_timeout,
+        ),
     )
     .await
-    .map_err(|_| ApiError::Timeout(state.events_query_timeout))??;
+    .map_err(|_| ApiError::Timeout(state.events_query_timeout))?;
+
+    let (total, events) = match result {
+        Ok(page) => page,
+        Err(err) if err.downcast_ref::<QueryTimeoutError>().is_some() => {
+            return Err(ApiError::Timeout(state.events_query_timeout));
+        }
+        Err(err) => return Err(ApiError::Internal(err)),
+    };
 
     Ok(Json(EventListResponse {
         contract_id: contract_id.to_string(),
@@ -450,6 +465,9 @@ mod tests {
     /// `FakeStore` answers the count for this contract, but never the page.
     const HANGING_PAGE_CONTRACT: &str = "contract-page-hangs";
 
+    /// `FakeStore` simulates PostgreSQL canceling the query via `statement_timeout`.
+    const PG_TIMEOUT_CONTRACT: &str = "contract-pg-timeout";
+
     /// `FakeStore` takes `SLOW_QUERY * 2` for the combined read on this contract.
     const SLOW_CONTRACT: &str = "contract-slow";
     const SLOW_QUERY: Duration = Duration::from_secs(2);
@@ -495,10 +513,12 @@ mod tests {
             &self,
             contract_id: &str,
             filters: &EventFilters,
+            _timeout: Duration,
         ) -> Result<(i64, Vec<ContractEvent>)> {
             assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
             match contract_id {
                 HANGING_COUNT_CONTRACT | HANGING_PAGE_CONTRACT => std::future::pending().await,
+                PG_TIMEOUT_CONTRACT => return Err(anyhow::Error::new(QueryTimeoutError)),
                 SLOW_CONTRACT => tokio::time::sleep(SLOW_QUERY * 2).await,
                 _ => {}
             }
@@ -1112,5 +1132,64 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_route_returns_503_timeout_when_postgres_cancels_query() {
+        let timeout = Duration::from_secs(30);
+        let (response, elapsed) = timed_get_events(PG_TIMEOUT_CONTRACT, timeout).await;
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "server-side statement_timeout should return immediately without waiting for tokio timeout: {elapsed:?}"
+        );
+        assert_timed_out(response).await;
+    }
+
+    #[tokio::test]
+    async fn events_route_forwards_timeout_budget_to_store() {
+        struct RecordingStore(Arc<std::sync::Mutex<Option<Duration>>>);
+
+        #[async_trait]
+        impl EventStore for RecordingStore {
+            async fn ping(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn checkpoint_age(&self) -> Result<Option<Duration>> {
+                Ok(None)
+            }
+            async fn latest_ledger(&self) -> Result<Option<i64>> {
+                Ok(Some(1))
+            }
+            async fn events_page_by_contract(
+                &self,
+                _contract_id: &str,
+                _filters: &EventFilters,
+                timeout: Duration,
+            ) -> Result<(i64, Vec<ContractEvent>)> {
+                *self.0.lock().unwrap() = Some(timeout);
+                Ok((0, vec![]))
+            }
+        }
+
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let budget = Duration::from_millis(4_321);
+        let router = create_router_with_store(
+            Arc::new(RecordingStore(Arc::clone(&recorded))),
+            ListenerStatus::default(),
+            &[],
+            budget,
+        );
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/events/contract-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*recorded.lock().unwrap(), Some(budget));
     }
 }

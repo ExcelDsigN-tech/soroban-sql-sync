@@ -103,7 +103,11 @@ const LISTING_LIMIT: usize = 1 << 16;
 /// each directory being merged at that moment. In Galexie's layout partitions do
 /// not overlap, so that is one directory at a time.
 ///
-/// Files added to the store after the survey may be missed.
+/// A single iteration surveys the store once, so files added after the survey
+/// starts are not yielded by that iterator. [`crate::ingest::backfill`] runs
+/// follow-up iterations over `next_expected..=to` to pick up tail files added
+/// while a backfill is running; files added behind `next_expected` to fill an
+/// earlier gap require a targeted rerun.
 pub struct FilesInRange {
     root: PathBuf,
     from: u32,

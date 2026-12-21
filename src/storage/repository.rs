@@ -3,7 +3,56 @@ use crate::types::{DecodedEvent, RawEvent};
 use anyhow::Result;
 use serde_json::Value;
 use sqlx::{types::Json, PgPool, Postgres, QueryBuilder};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    time::{Duration, Instant},
+};
+
+/// PostgreSQL canceled a statement because the configured query timeout expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryTimeoutError;
+
+impl fmt::Display for QueryTimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PostgreSQL canceled the query due to statement_timeout")
+    }
+}
+
+impl std::error::Error for QueryTimeoutError {}
+
+fn statement_timeout_ms(remaining: Duration) -> Result<String, QueryTimeoutError> {
+    if remaining.is_zero() {
+        return Err(QueryTimeoutError);
+    }
+    let ms = remaining.as_millis().clamp(1, u32::MAX as u128);
+    Ok(ms.to_string())
+}
+
+fn map_query_error(err: sqlx::Error) -> anyhow::Error {
+    // PostgreSQL SQLSTATE 57014 (`query_canceled`) is raised when `statement_timeout` fires.
+    if err
+        .as_database_error()
+        .and_then(|db| db.code())
+        .as_deref()
+        == Some("57014")
+    {
+        return anyhow::Error::new(QueryTimeoutError);
+    }
+    err.into()
+}
+
+async fn set_local_statement_timeout(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    remaining: Duration,
+) -> Result<()> {
+    let ms = statement_timeout_ms(remaining).map_err(anyhow::Error::new)?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(ms)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventFilters {
@@ -85,11 +134,30 @@ impl EventRepository {
         contract_id: &str,
         filters: &EventFilters,
     ) -> Result<(i64, Vec<ContractEvent>)> {
+        self.events_page_by_contract_filtered_with_timeout(contract_id, filters, None)
+            .await
+    }
+
+    /// Variant of [`Self::events_page_by_contract_filtered`] that enforces a
+    /// server-side `SET LOCAL statement_timeout` across the count and page
+    /// queries so PostgreSQL cancels work if `timeout` elapses.
+    pub async fn events_page_by_contract_filtered_with_timeout(
+        &self,
+        contract_id: &str,
+        filters: &EventFilters,
+        timeout: Option<Duration>,
+    ) -> Result<(i64, Vec<ContractEvent>)> {
+        let deadline = timeout.map(|limit| Instant::now() + limit);
         let mut tx = self.pool.begin().await?;
         // Must be the first statement of the transaction.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
+
+        if let Some(deadline) = deadline {
+            set_local_statement_timeout(&mut tx, deadline.saturating_duration_since(Instant::now()))
+                .await?;
+        }
 
         let mut count_query = QueryBuilder::<Postgres>::new(
             "SELECT COUNT(*) FROM contract_events WHERE contract_id = ",
@@ -99,7 +167,13 @@ impl EventRepository {
         let total = count_query
             .build_query_scalar::<i64>()
             .fetch_one(&mut *tx)
-            .await?;
+            .await
+            .map_err(map_query_error)?;
+
+        if let Some(deadline) = deadline {
+            set_local_statement_timeout(&mut tx, deadline.saturating_duration_since(Instant::now()))
+                .await?;
+        }
 
         let mut page_query = QueryBuilder::<Postgres>::new(
             r#"SELECT id, ledger_seq, tx_hash, contract_id, event_type,
@@ -117,7 +191,8 @@ impl EventRepository {
         let events = page_query
             .build_query_as::<ContractEvent>()
             .fetch_all(&mut *tx)
-            .await?;
+            .await
+            .map_err(map_query_error)?;
 
         tx.commit().await?;
         Ok((total, events))
@@ -904,5 +979,36 @@ mod tests {
             .map(|event| serde_json::to_value(event).unwrap()["created_at"].clone())
             .collect();
         assert_eq!(returned, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn statement_timeout_ms_rejects_zero_and_clamps_submillisecond() {
+        assert_eq!(statement_timeout_ms(Duration::ZERO), Err(QueryTimeoutError));
+        assert_eq!(
+            statement_timeout_ms(Duration::from_micros(250)),
+            Ok("1".to_string())
+        );
+        assert_eq!(
+            statement_timeout_ms(Duration::from_millis(2500)),
+            Ok("2500".to_string())
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn set_local_statement_timeout_cancels_slow_query(pool: PgPool) {
+        let mut tx = pool.begin().await.unwrap();
+        set_local_statement_timeout(&mut tx, Duration::from_millis(25))
+            .await
+            .unwrap();
+        let err = sqlx::query("SELECT pg_sleep(1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        let mapped = map_query_error(err);
+        assert!(
+            mapped.downcast_ref::<QueryTimeoutError>().is_some(),
+            "expected QueryTimeoutError, got {mapped:?}"
+        );
     }
 }
