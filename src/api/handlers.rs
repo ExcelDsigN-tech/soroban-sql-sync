@@ -2,7 +2,7 @@ use crate::{
     api::errors::ApiError,
     ingest::ListenerStatus,
     metrics::METRICS,
-    storage::{ContractEvent, EventFilters, EventRepository, QueryTimeoutError},
+    storage::{ContractEvent, EventFilters, EventRepository, QueryPhaseTracker, QueryTimeoutError},
     types::HealthResponse,
 };
 use anyhow::Result;
@@ -53,12 +53,15 @@ pub trait EventStore: Send + Sync {
     async fn latest_ledger(&self) -> Result<Option<i64>>;
 
     /// Total number of matching events and one page of them, read from the
-    /// same snapshot so the two always agree, bounded by `timeout`.
+    /// same snapshot so the two always agree, bounded by `timeout`. When
+    /// `phase` is provided, the store records whether the `count` or `page`
+    /// sub-query is in flight.
     async fn events_page_by_contract(
         &self,
         contract_id: &str,
         filters: &EventFilters,
         timeout: Duration,
+        phase: Option<&QueryPhaseTracker>,
     ) -> Result<(i64, Vec<ContractEvent>)>;
 }
 
@@ -81,9 +84,15 @@ impl EventStore for EventRepository {
         contract_id: &str,
         filters: &EventFilters,
         timeout: Duration,
+        phase: Option<&QueryPhaseTracker>,
     ) -> Result<(i64, Vec<ContractEvent>)> {
-        self.events_page_by_contract_filtered_with_timeout(contract_id, filters, Some(timeout))
-            .await
+        self.events_page_by_contract_filtered_with_timeout(
+            contract_id,
+            filters,
+            Some(timeout),
+            phase,
+        )
+        .await
     }
 }
 
@@ -289,20 +298,29 @@ async fn events_by_contract(
     let (filters, page, page_size) = query.into_filters()?;
     // One deadline for the combined snapshot, enforced both in PostgreSQL
     // (`statement_timeout`) and on the Rust future so a timed-out request
-    // cancels database work as well as the client response.
+    // cancels database work as well as the client response. Track which
+    // sub-query was running so a timeout can point the client at the right
+    // thing to narrow.
+    let phase = QueryPhaseTracker::default();
     let result = tokio::time::timeout(
         state.events_query_timeout,
-        state
-            .store
-            .events_page_by_contract(contract_id, &filters, state.events_query_timeout),
+        state.store.events_page_by_contract(
+            contract_id,
+            &filters,
+            state.events_query_timeout,
+            Some(&phase),
+        ),
     )
     .await
-    .map_err(|_| ApiError::Timeout(state.events_query_timeout))?;
+    .map_err(|_| ApiError::TimeoutInPhase(state.events_query_timeout, phase.current().as_str()))?;
 
     let (total, events) = match result {
         Ok(page) => page,
         Err(err) if err.downcast_ref::<QueryTimeoutError>().is_some() => {
-            return Err(ApiError::Timeout(state.events_query_timeout));
+            return Err(ApiError::TimeoutInPhase(
+                state.events_query_timeout,
+                phase.current().as_str(),
+            ));
         }
         Err(err) => return Err(ApiError::Internal(err)),
     };
@@ -445,6 +463,7 @@ fn next_correlation_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::repository::QueryPhase;
     use axum::{
         body::{self, Body},
         http::Request,
@@ -512,12 +531,38 @@ mod tests {
             contract_id: &str,
             filters: &EventFilters,
             _timeout: Duration,
+            phase: Option<&QueryPhaseTracker>,
         ) -> Result<(i64, Vec<ContractEvent>)> {
             assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
             match contract_id {
-                HANGING_COUNT_CONTRACT | HANGING_PAGE_CONTRACT => std::future::pending().await,
-                PG_TIMEOUT_CONTRACT => return Err(anyhow::Error::new(QueryTimeoutError)),
-                SLOW_CONTRACT => tokio::time::sleep(SLOW_QUERY * 2).await,
+                HANGING_COUNT_CONTRACT => {
+                    if let Some(phase) = phase {
+                        phase.set(QueryPhase::Count);
+                    }
+                    std::future::pending().await
+                }
+                HANGING_PAGE_CONTRACT => {
+                    if let Some(phase) = phase {
+                        phase.set(QueryPhase::Page);
+                    }
+                    std::future::pending().await
+                }
+                PG_TIMEOUT_CONTRACT => {
+                    if let Some(phase) = phase {
+                        phase.set(QueryPhase::Count);
+                    }
+                    return Err(anyhow::Error::new(QueryTimeoutError));
+                }
+                SLOW_CONTRACT => {
+                    if let Some(phase) = phase {
+                        phase.set(QueryPhase::Count);
+                    }
+                    tokio::time::sleep(SLOW_QUERY).await;
+                    if let Some(phase) = phase {
+                        phase.set(QueryPhase::Page);
+                    }
+                    tokio::time::sleep(SLOW_QUERY).await;
+                }
                 _ => {}
             }
             self.page_calls.fetch_add(1, Ordering::SeqCst);
@@ -884,13 +929,15 @@ mod tests {
         (response, started.elapsed())
     }
 
-    async fn assert_timed_out(response: Response) {
+    async fn assert_timed_out_in_phase(response: Response, phase: &str) {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key("x-correlation-id"));
         assert_eq!(
             json_body(response).await,
             serde_json::json!({
-                "error": "The query took too long; narrow the filters or try again later",
+                "error": format!(
+                    "The {phase} query took too long; narrow the filters or reduce page_size and try again"
+                ),
                 "code": "timeout",
             })
         );
@@ -900,7 +947,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn events_route_returns_503_timeout_when_the_store_never_answers() {
         let timeout = Duration::from_millis(750);
-        for contract_id in [HANGING_COUNT_CONTRACT, HANGING_PAGE_CONTRACT] {
+        for (contract_id, phase) in [
+            (HANGING_COUNT_CONTRACT, "count"),
+            (HANGING_PAGE_CONTRACT, "page"),
+        ] {
             let (response, elapsed) = timed_get_events(contract_id, timeout).await;
             assert!(elapsed >= timeout, "{contract_id}: {elapsed:?}");
             // tokio timers have millisecond granularity
@@ -908,15 +958,16 @@ mod tests {
                 elapsed <= timeout + Duration::from_millis(2),
                 "{contract_id}: {elapsed:?}"
             );
-            assert_timed_out(response).await;
+            assert_timed_out_in_phase(response, phase).await;
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_events_timeout_covers_the_combined_query() {
-        // The combined count and page read takes SLOW_QUERY * 2.
+        // The combined count and page read takes SLOW_QUERY * 2. A timeout
+        // after the count finished names the page phase.
         let (response, _) = timed_get_events(SLOW_CONTRACT, SLOW_QUERY * 3 / 2).await;
-        assert_timed_out(response).await;
+        assert_timed_out_in_phase(response, "page").await;
 
         let (response, _) = timed_get_events(SLOW_CONTRACT, SLOW_QUERY * 3).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1140,7 +1191,7 @@ mod tests {
             elapsed < Duration::from_millis(10),
             "server-side statement_timeout should return immediately without waiting for tokio timeout: {elapsed:?}"
         );
-        assert_timed_out(response).await;
+        assert_timed_out_in_phase(response, "count").await;
     }
 
     #[tokio::test]
@@ -1163,6 +1214,7 @@ mod tests {
                 _contract_id: &str,
                 _filters: &EventFilters,
                 timeout: Duration,
+                _phase: Option<&QueryPhaseTracker>,
             ) -> Result<(i64, Vec<ContractEvent>)> {
                 *self.0.lock().unwrap() = Some(timeout);
                 Ok((0, vec![]))

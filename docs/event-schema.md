@@ -58,6 +58,10 @@ The decoder's `data` holds the decoded `topics` and the payload as `value`. When
 an event is stored, `topics` goes to the `topics` column and `value` to the
 `data` column, so `data` in the database and the REST API is the payload alone.
 
+`topics` is `null` for rows that did not come from an envelope payload: stored
+`decode_error` rows and decoded bare ScVal payloads without envelope wrapping.
+API consumers must treat `topics: null` as valid.
+
 The decoder outputs below are those of the [XDR fixtures](#xdr-fixtures), and a
 test compares them.
 

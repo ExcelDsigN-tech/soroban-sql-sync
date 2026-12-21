@@ -130,18 +130,21 @@ impl EventRepository {
         contract_id: &str,
         filters: &EventFilters,
     ) -> Result<(i64, Vec<ContractEvent>)> {
-        self.events_page_by_contract_filtered_with_timeout(contract_id, filters, None)
+        self.events_page_by_contract_filtered_with_timeout(contract_id, filters, None, None)
             .await
     }
 
     /// Variant of [`Self::events_page_by_contract_filtered`] that enforces a
     /// server-side `SET LOCAL statement_timeout` across the count and page
-    /// queries so PostgreSQL cancels work if `timeout` elapses.
+    /// queries so PostgreSQL cancels work if `timeout` elapses, and records
+    /// which sub-query is running so a client timeout can name the slow phase
+    /// (#237).
     pub async fn events_page_by_contract_filtered_with_timeout(
         &self,
         contract_id: &str,
         filters: &EventFilters,
         timeout: Option<Duration>,
+        phase: Option<&QueryPhaseTracker>,
     ) -> Result<(i64, Vec<ContractEvent>)> {
         let deadline = timeout.map(|limit| Instant::now() + limit);
         let mut tx = self.pool.begin().await?;
@@ -150,6 +153,9 @@ impl EventRepository {
             .execute(&mut *tx)
             .await?;
 
+        if let Some(phase) = phase {
+            phase.set(QueryPhase::Count);
+        }
         if let Some(deadline) = deadline {
             set_local_statement_timeout(
                 &mut tx,
@@ -157,7 +163,6 @@ impl EventRepository {
             )
             .await?;
         }
-
         let mut count_query = QueryBuilder::<Postgres>::new(
             "SELECT COUNT(*) FROM contract_events WHERE contract_id = ",
         );
@@ -169,6 +174,9 @@ impl EventRepository {
             .await
             .map_err(map_query_error)?;
 
+        if let Some(phase) = phase {
+            phase.set(QueryPhase::Page);
+        }
         if let Some(deadline) = deadline {
             set_local_statement_timeout(
                 &mut tx,
@@ -176,7 +184,6 @@ impl EventRepository {
             )
             .await?;
         }
-
         let mut page_query = QueryBuilder::<Postgres>::new(
             r#"SELECT id, ledger_seq, tx_hash, contract_id, event_type,
                       topics, data, created_at
@@ -396,7 +403,7 @@ impl EventRepository {
                SET event_type = d.event_type, topics = d.topics, data = d.data
                FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::jsonb[])
                     AS d(id, event_type, topics, data)
-               WHERE e.id = d.id AND e.event_type = 'decode_error' AND e.topics IS NULL"#,
+               WHERE e.id = d.id AND e.event_type = 'decode_error'"#,
         )
         .bind(ids)
         .bind(event_types)
@@ -409,10 +416,64 @@ impl EventRepository {
     }
 }
 
-/// The decoder returns `{topics, value}`. Topics go to the `topics` column as
-/// a JSON string and the value to `data`, as documented in
-/// docs/event-schema.md. Anything else (such as a `decode_error` body with the
-/// error and raw payload) is stored whole in `data`.
+/// The two sub-queries `/events` runs in one snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryPhase {
+    Count,
+    Page,
+}
+
+impl QueryPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueryPhase::Count => "count",
+            QueryPhase::Page => "page",
+        }
+    }
+}
+
+/// Records the sub-query currently in flight, so a timeout in the handler can
+/// report which phase likely caused it (#237).
+#[derive(Debug)]
+pub struct QueryPhaseTracker(std::sync::Mutex<QueryPhase>);
+
+impl Default for QueryPhaseTracker {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(QueryPhase::Count))
+    }
+}
+
+impl QueryPhaseTracker {
+    pub fn set(&self, phase: QueryPhase) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = phase;
+    }
+
+    pub fn current(&self) -> QueryPhase {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Splits decoded event data into the `topics` and `data` columns.
+///
+/// The decoder returns `{topics, value}` for events parsed from an envelope:
+/// topics go to the `topics` column as a JSON string and the value to `data`,
+/// as documented in docs/event-schema.md.
+///
+/// Anything else is stored whole in `data` with `topics = NULL`:
+///
+/// - `decode_error` rows, whose payload contains error metadata rather than
+///   event topics, and
+/// - decoded bare ScVal XDR payloads (valid XDR without envelope wrapping),
+///   which naturally have no topics.
+///
+/// API consumers must therefore treat `topics: null` as valid and must not
+/// assume every row has a topic array. See docs/event-schema.md.
 fn split_topics(data: &Value) -> (Option<String>, &Value) {
     match (data.get("topics"), data.get("value")) {
         (Some(topics), Some(value)) => (Some(topics.to_string()), value),
@@ -438,6 +499,27 @@ fn push_event_filters(query: &mut QueryBuilder<Postgres>, filters: &EventFilters
 mod tests {
     use super::*;
     use crate::ingest::decoder::XdrDecoder;
+
+    #[test]
+    fn split_topics_only_splits_decoded_envelopes() {
+        let envelope = serde_json::json!({
+            "topics": ["transfer"],
+            "value": 25,
+        });
+        assert_eq!(
+            split_topics(&envelope),
+            (Some(r#"["transfer"]"#.to_string()), &serde_json::json!(25))
+        );
+
+        let decode_error = serde_json::json!({
+            "error": "bad xdr",
+            "raw_payload": "AA==",
+        });
+        assert_eq!(split_topics(&decode_error), (None, &decode_error));
+
+        let bare_scval = serde_json::json!({ "value": 25 });
+        assert_eq!(split_topics(&bare_scval), (None, &bare_scval));
+    }
 
     fn raw(event_id: &str, ledger_seq: u64, payload: &str) -> RawEvent {
         RawEvent {

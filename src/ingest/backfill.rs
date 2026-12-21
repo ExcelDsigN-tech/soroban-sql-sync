@@ -316,15 +316,26 @@ pub async fn run(args: &[String]) -> Result<()> {
         ledgers = summary.ledgers,
         events = summary.events,
         stored = summary.stored,
+        decode_errors = summary.decode_errors,
         "backfill finished"
     );
     Ok(())
 }
 
+/// What one file's sink did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StoreOutcome {
+    /// Events newly inserted (already stored ids are skipped).
+    stored: u64,
+    /// Events decoded into `decode_error` rows and needing a later redecode.
+    decode_errors: u64,
+}
+
 /// Where backfill puts the events of one Galexie file.
 trait EventSink {
-    /// Stores the events and returns how many were new.
-    async fn store(&mut self, events: &[RawEvent]) -> Result<u64>;
+    /// Stores the events and reports how many were new and how many failed
+    /// to decode.
+    async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome>;
 }
 
 struct RepositorySink {
@@ -333,12 +344,23 @@ struct RepositorySink {
 }
 
 impl EventSink for RepositorySink {
-    async fn store(&mut self, events: &[RawEvent]) -> Result<u64> {
+    async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+        let mut decode_errors = 0u64;
         let batch = events
             .iter()
-            .map(|raw| (raw.clone(), self.decoder.decode_non_fatal(raw)))
+            .map(|raw| {
+                let decoded = self.decoder.decode_non_fatal(raw);
+                if decoded.event_type == "decode_error" {
+                    decode_errors += 1;
+                }
+                (raw.clone(), decoded)
+            })
             .collect::<Vec<_>>();
-        self.repository.store_events(&batch).await
+        let stored = self.repository.store_events(&batch).await?;
+        Ok(StoreOutcome {
+            stored,
+            decode_errors,
+        })
     }
 }
 
@@ -349,6 +371,9 @@ struct Summary {
     ledgers: u64,
     events: usize,
     stored: u64,
+    /// Events stored as `decode_error` rows that will need a later redecode
+    /// run.
+    decode_errors: u64,
 }
 
 /// Streams `from..=to` out of the store into `sink`, one file at a time.
@@ -427,22 +452,26 @@ async fn backfill_range<S: EventSink>(
                 next_expected = sequence + 1;
             }
 
-            let stored = sink
+            let outcome = sink
                 .store(&events)
                 .await
                 .with_context(|| resume(resume_from))?;
+            let stored = outcome.stored;
+            let decode_errors = outcome.decode_errors;
             resume_from = next_expected;
             pass_files += 1;
             summary.files += 1;
             summary.ledgers += ledger_count;
             summary.events += events.len();
             summary.stored += stored;
+            summary.decode_errors += decode_errors;
             tracing::info!(
                 file = summary.files,
                 path = %file.path.display(),
                 ledgers = ledger_count,
                 events = events.len(),
                 stored,
+                decode_errors,
                 next_ledger = resume_from,
                 "backfilled file"
             );
@@ -808,7 +837,7 @@ mod tests {
     struct RecordingSink(Vec<Vec<u32>>);
 
     impl EventSink for RecordingSink {
-        async fn store(&mut self, events: &[RawEvent]) -> Result<u64> {
+        async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
             let tags = events
                 .iter()
                 .map(|raw| {
@@ -821,7 +850,10 @@ mod tests {
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.0.push(tags);
-            Ok(events.len() as u64)
+            Ok(StoreOutcome {
+                stored: events.len() as u64,
+                decode_errors: 0,
+            })
         }
     }
 
@@ -869,7 +901,44 @@ mod tests {
                 files: 2,
                 ledgers: 3,
                 events: 3,
-                stored: 3
+                stored: 3,
+                decode_errors: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_summary_counts_decode_errors_per_file() {
+        struct DecodeErrorSink;
+        impl EventSink for DecodeErrorSink {
+            async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+                Ok(StoreOutcome {
+                    stored: 1,
+                    decode_errors: events.len() as u64 - 1,
+                })
+            }
+        }
+
+        let store = TempStore::new("backfill-decode-errors");
+        write_ledgers(&store, "FFFFFF3F", &[192, 193]);
+        let mut sink = DecodeErrorSink;
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            192,
+            193,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            summary,
+            Summary {
+                files: 1,
+                ledgers: 2,
+                events: 2,
+                stored: 1,
+                decode_errors: 1,
             }
         );
     }
@@ -932,7 +1001,7 @@ mod tests {
         }
 
         impl EventSink for AppendingSink {
-            async fn store(&mut self, events: &[RawEvent]) -> Result<u64> {
+            async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
                 let stored = self.inner.store(events).await?;
                 if let Some(callback) = self.on_first_store.take() {
                     callback();
@@ -978,6 +1047,7 @@ mod tests {
                 ledgers: 4,
                 events: 4,
                 stored: 4,
+                decode_errors: 0,
             }
         );
     }
