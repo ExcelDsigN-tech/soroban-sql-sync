@@ -9,6 +9,10 @@ const REFRESH_SECONDS = [5, 6, 7, 8, 9, 10];
 export function App() {
   const [refreshSeconds, setRefreshSeconds] = useState(REFRESH_SECONDS[0]);
   const { state, refresh } = useHealth(refreshSeconds * 1000);
+  const lastRefreshedAt =
+    state.kind === 'ready'
+      ? state.health.last_refreshed_at ?? state.checkedAt.toISOString()
+      : null;
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
@@ -39,7 +43,7 @@ export function App() {
           <HealthWidget state={state} onRefresh={refresh} />
         </div>
         <div className="md:col-span-2">
-          <EventsTable refreshIntervalMs={refreshSeconds * 1000} />
+          <EventsTable refreshIntervalMs={refreshSeconds * 1000} lastRefreshedAt={lastRefreshedAt} />
         </div>
       </main>
     </div>

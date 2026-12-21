@@ -30,9 +30,11 @@ const short = (value: string) => (value.length > 16 ? `${value.slice(0, 8)}…${
 export function EventsTable({
   contracts = configuredContracts(),
   refreshIntervalMs,
+  lastRefreshedAt,
 }: {
   contracts?: string[];
   refreshIntervalMs?: number;
+  lastRefreshedAt?: string | null;
 }) {
   const [contractId, setContractId] = useState<string | null>(contracts[0] ?? null);
   const [draft, setDraft] = useState(contracts[0] ?? '');
@@ -67,7 +69,13 @@ export function EventsTable({
 
   return (
     <section aria-labelledby={`${listId}-title`} aria-busy={state.kind === 'loading'} className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-      <h2 id={`${listId}-title`} className="text-base font-semibold">Recent events</h2>
+      <div className="flex items-center justify-between gap-3">
+        <h2 id={`${listId}-title`} className="text-base font-semibold">Recent events</h2>
+        <p className="text-xs text-slate-500">
+          Last refreshed:{' '}
+          {lastRefreshedAt ? new Date(lastRefreshedAt).toLocaleString() : '—'}
+        </p>
+      </div>
 
       <form onSubmit={pick} className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
         <div className="flex-1">

@@ -10,6 +10,7 @@ export interface Health {
   database: string;
   ingestion: string;
   latest_ledger: number | null;
+  last_refreshed_at?: string;
 }
 
 /** A request that did not produce the expected response. */
@@ -66,6 +67,7 @@ export async function fetchHealth(signal?: AbortSignal): Promise<Health> {
     database: body.database,
     ingestion: body.ingestion,
     latest_ledger: typeof body.latest_ledger === 'number' ? body.latest_ledger : null,
+    last_refreshed_at: typeof body.last_refreshed_at === 'string' ? body.last_refreshed_at : undefined,
   };
 }
 
@@ -151,13 +153,14 @@ function isContractEvent(event: unknown): event is ContractEvent {
   );
 }
 
-function isHealthBody(body: unknown): body is Omit<Health, 'latest_ledger'> & { latest_ledger?: number | null } {
+function isHealthBody(body: unknown): body is Omit<Health, 'latest_ledger'> & { latest_ledger?: number | null; last_refreshed_at?: string } {
   return (
     isRecord(body) &&
     typeof body.status === 'string' &&
     typeof body.database === 'string' &&
     typeof body.ingestion === 'string' &&
-    (body.latest_ledger === null || body.latest_ledger === undefined || typeof body.latest_ledger === 'number')
+    (body.latest_ledger === null || body.latest_ledger === undefined || typeof body.latest_ledger === 'number') &&
+    (body.last_refreshed_at === undefined || typeof body.last_refreshed_at === 'string')
   );
 }
 

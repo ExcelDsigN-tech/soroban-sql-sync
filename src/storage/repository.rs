@@ -220,6 +220,25 @@ impl EventRepository {
         Ok(row)
     }
 
+    pub async fn get_event_by_id(&self, event_id: &str) -> Result<Option<ContractEvent>> {
+        let row = sqlx::query_as::<_, ContractEvent>(
+            r#"SELECT e.id, e.event_id, e.ledger_seq, e.tx_hash, e.contract_id, e.event_type,
+                      e.topics, e.data,
+                      CASE
+                          WHEN l.hash IS NULL OR l.hash NOT LIKE 'ledger-%' THEN l.timestamp
+                          ELSE NULL
+                      END AS ledger_closed_at,
+                      e.created_at
+               FROM contract_events e
+               LEFT JOIN ledgers l ON l.sequence = e.ledger_seq
+               WHERE e.event_id = $1"#,
+        )
+        .bind(event_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// Checks that the database answers.
     pub async fn ping(&self) -> Result<()> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
@@ -1083,6 +1102,21 @@ mod tests {
             assert!(event_ids.iter().any(|id| id == event_id), "{event_id}");
             assert!(event.ledger_closed_at.is_some(), "{event_id}");
         }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn get_event_by_id_uses_event_id_lookup(pool: PgPool) {
+        let event_ids = seed_events(&pool, "CLOOKUP", 500, 2).await;
+        let repo = EventRepository::new(pool);
+        let event = repo
+            .get_event_by_id(&event_ids[0])
+            .await
+            .unwrap()
+            .expect("event exists");
+        assert_eq!(event.event_id.as_deref(), Some(event_ids[0].as_str()));
+        assert_eq!(event.contract_id, "CLOOKUP");
+        assert!(repo.get_event_by_id("missing").await.unwrap().is_none());
     }
 
     #[sqlx::test(migrations = "./migrations")]
