@@ -275,6 +275,76 @@ mod tests {
     }
 
     #[test]
+    fn muxed_account_address_renders_exact_strkey() {
+        let address = ScAddress::MuxedAccount(MuxedEd25519Account {
+            id: 42,
+            ed25519: Uint256([3_u8; 32]),
+        });
+        let value = scval_to_json(&ScVal::Address(address)).unwrap();
+        assert_eq!(
+            value,
+            Value::String(
+                "MABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAAAAAAAAAAAFI7A6"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn claimable_balance_address_renders_exact_strkey() {
+        let address = ScAddress::ClaimableBalance(ClaimableBalanceId::ClaimableBalanceIdTypeV0(
+            Hash([4_u8; 32]),
+        ));
+        let value = scval_to_json(&ScVal::Address(address)).unwrap();
+        assert_eq!(
+            value,
+            Value::String(
+                "BAAAAAAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCEHWA".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn liquidity_pool_address_renders_exact_strkey() {
+        let address = ScAddress::LiquidityPool(PoolId(Hash([5_u8; 32])));
+        let value = scval_to_json(&ScVal::Address(address)).unwrap();
+        assert_eq!(
+            value,
+            Value::String("LACQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQL3QZ".to_string())
+        );
+    }
+
+    #[test]
+    fn real_testnet_getevents_fixture_decodes_without_error() {
+        let decoder = XdrDecoder::new();
+        let fixture = include_str!("../../fixtures/backfill/testnet-ledger-6321027/getEvents.json");
+        let value: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let events = value["events"].as_array().unwrap();
+        assert!(!events.is_empty());
+
+        for ev in events {
+            let payload = serde_json::json!({
+                "topic": ev["topic"].clone(),
+                "value": ev["value"].clone(),
+            })
+            .to_string();
+            let raw = RawEvent {
+                event_id: ev["id"].as_str().unwrap().to_string(),
+                ledger_seq: ev["ledger"].as_u64().unwrap(),
+                ledger_closed_at: ev["ledgerClosedAt"].as_str().unwrap().to_string(),
+                tx_hash: ev["txHash"].as_str().unwrap().to_string(),
+                contract_id: ev["contractId"].as_str().unwrap().to_string(),
+                xdr_payload: payload,
+            };
+
+            let decoded = decoder.decode(&raw).unwrap_or_else(|err| {
+                panic!("fixture event {} should decode: {err}", raw.event_id)
+            });
+            assert!(!decoded.event_type.is_empty());
+        }
+    }
+
+    #[test]
     fn test_decode_non_fatal_handles_malformed_xdr_gracefully() {
         let decoder = XdrDecoder::new();
         let bad_raw = RawEvent {
