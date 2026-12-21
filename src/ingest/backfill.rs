@@ -349,6 +349,9 @@ struct Summary {
     ledgers: u64,
     events: usize,
     stored: u64,
+    /// Events stored as `decode_error` rows (events minus stored) that will
+    /// need a later redecode run.
+    decode_errors: u64,
 }
 
 /// Streams `from..=to` out of the store into `sink`, one file at a time.
@@ -408,12 +411,15 @@ async fn backfill_range<S: EventSink>(
         summary.ledgers += ledger_count;
         summary.events += events.len();
         summary.stored += stored;
+        let decode_errors = (events.len() as u64).saturating_sub(stored);
+        summary.decode_errors += decode_errors;
         tracing::info!(
             file = number + 1,
             path = %file.path.display(),
             ledgers = ledger_count,
             events = events.len(),
             stored,
+            decode_errors,
             next_ledger = resume_from,
             "backfilled file"
         );

@@ -319,7 +319,7 @@ impl EventRepository {
                SET event_type = d.event_type, topics = d.topics, data = d.data
                FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::jsonb[])
                     AS d(id, event_type, topics, data)
-               WHERE e.id = d.id AND e.event_type = 'decode_error' AND e.topics IS NULL"#,
+               WHERE e.id = d.id AND e.event_type = 'decode_error'"#,
         )
         .bind(ids)
         .bind(event_types)
@@ -332,10 +332,21 @@ impl EventRepository {
     }
 }
 
-/// The decoder returns `{topics, value}`. Topics go to the `topics` column as
-/// a JSON string and the value to `data`, as documented in
-/// docs/event-schema.md. Anything else (such as a `decode_error` body with the
-/// error and raw payload) is stored whole in `data`.
+/// Splits decoded event data into the `topics` and `data` columns.
+///
+/// The decoder returns `{topics, value}` for events parsed from an envelope:
+/// topics go to the `topics` column as a JSON string and the value to `data`,
+/// as documented in docs/event-schema.md.
+///
+/// Anything else is stored whole in `data` with `topics = NULL`:
+///
+/// - `decode_error` rows, whose payload contains error metadata rather than
+///   event topics, and
+/// - decoded bare ScVal XDR payloads (valid XDR without envelope wrapping),
+///   which naturally have no topics.
+///
+/// API consumers must therefore treat `topics: null` as valid and must not
+/// assume every row has a topic array. See docs/event-schema.md.
 fn split_topics(data: &Value) -> (Option<String>, &Value) {
     match (data.get("topics"), data.get("value")) {
         (Some(topics), Some(value)) => (Some(topics.to_string()), value),
