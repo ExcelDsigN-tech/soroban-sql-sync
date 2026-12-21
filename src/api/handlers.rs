@@ -230,7 +230,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
         anyhow::Ok((latest_ledger, state.store.checkpoint_age().await?))
     };
 
-    let error = match tokio::time::timeout(HEALTH_DB_TIMEOUT, checks).await {
+    let (is_transient, error) = match tokio::time::timeout(HEALTH_DB_TIMEOUT, checks).await {
         Ok(Ok((latest_ledger, checkpoint_age))) => {
             let ingestion = ingestion_state(running_for, checkpoint_age);
             let status = if ingestion == "running" {
@@ -248,18 +248,22 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
                 }),
             );
         }
-        Ok(Err(error)) => error,
-        Err(_) => anyhow::anyhow!("no answer within {HEALTH_DB_TIMEOUT:?}"),
+        Ok(Err(error)) => (false, error),
+        Err(_) => (true, anyhow::anyhow!("no answer within {HEALTH_DB_TIMEOUT:?}")),
     };
 
-    tracing::error!("health check: database unavailable: {error:#}");
-    // The listener cannot store anything without the database.
-    let ingestion = running_for.map_or("stopped", |_| "stalled");
+    tracing::error!("health check: database unavailable (transient={is_transient}): {error:#}");
+    let ingestion = if is_transient {
+        "degraded"
+    } else {
+        running_for.map_or("stopped", |_| "stalled")
+    };
+    let status = if is_transient { "degraded" } else { "unavailable" };
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(HealthResponse {
-            status: "unavailable".to_string(),
-            database: "unavailable".to_string(),
+            status: status.to_string(),
+            database: status.to_string(),
             ingestion: ingestion.to_string(),
             latest_ledger: None,
         }),
