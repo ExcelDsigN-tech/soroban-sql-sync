@@ -253,14 +253,24 @@ mod tests {
 
     #[test]
     fn thirty_two_bit_integers_and_128_bit_integers_keep_their_encoding() {
-        assert_eq!(scval_to_json(&ScVal::U32(u32::MAX)).unwrap(), json!(4_294_967_295_u32));
-        assert_eq!(scval_to_json(&ScVal::I32(i32::MIN)).unwrap(), json!(-2_147_483_648_i32));
+        assert_eq!(
+            scval_to_json(&ScVal::U32(u32::MAX)).unwrap(),
+            json!(4_294_967_295_u32)
+        );
+        assert_eq!(
+            scval_to_json(&ScVal::I32(i32::MIN)).unwrap(),
+            json!(-2_147_483_648_i32)
+        );
         assert_eq!(
             scval_to_json(&ScVal::U128(UInt128Parts { hi: 0, lo: 5 })).unwrap(),
             json!("5")
         );
         assert_eq!(
-            scval_to_json(&ScVal::I128(Int128Parts { hi: -1, lo: u64::MAX })).unwrap(),
+            scval_to_json(&ScVal::I128(Int128Parts {
+                hi: -1,
+                lo: u64::MAX
+            }))
+            .unwrap(),
             json!("-1")
         );
     }

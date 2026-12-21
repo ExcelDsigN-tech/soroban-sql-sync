@@ -33,48 +33,28 @@ impl EventRepository {
         Self { pool }
     }
 
-    pub async fn get_events_by_contract_filtered(
+    #[cfg(test)]
+    async fn get_events_by_contract_filtered(
         &self,
         contract_id: &str,
         filters: &EventFilters,
     ) -> Result<Vec<ContractEvent>> {
-        let mut query = QueryBuilder::<Postgres>::new(
-            r#"SELECT id, ledger_seq, tx_hash, contract_id, event_type,
-                      topics, data, created_at
-               FROM contract_events
-               WHERE contract_id = "#,
-        );
-        query.push_bind(contract_id);
-        push_event_filters(&mut query, filters);
-        query
-            .push(" ORDER BY ledger_seq DESC, id DESC LIMIT ")
-            .push_bind(filters.limit)
-            .push(" OFFSET ")
-            .push_bind(filters.offset);
-
-        let events = query
-            .build_query_as::<ContractEvent>()
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(events)
+        Ok(self
+            .events_page_by_contract_filtered(contract_id, filters)
+            .await?
+            .1)
     }
 
-    pub async fn count_events_by_contract_filtered(
+    #[cfg(test)]
+    async fn count_events_by_contract_filtered(
         &self,
         contract_id: &str,
         filters: &EventFilters,
     ) -> Result<i64> {
-        let mut query = QueryBuilder::<Postgres>::new(
-            "SELECT COUNT(*) FROM contract_events WHERE contract_id = ",
-        );
-        query.push_bind(contract_id);
-        push_event_filters(&mut query, filters);
-
-        let count = query
-            .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(count)
+        Ok(self
+            .events_page_by_contract_filtered(contract_id, filters)
+            .await?
+            .0)
     }
 
     /// Returns the total number of matching events and one page of them from
