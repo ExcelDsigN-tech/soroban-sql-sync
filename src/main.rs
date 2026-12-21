@@ -50,7 +50,10 @@ async fn main() -> Result<()> {
 
     // Load configuration from environment
     let config = config::Config::from_env()?;
-    info!("Config loaded: {:?}", config);
+    info!(
+        rpc_host = config::url_host(&config.soroban_rpc_url),
+        "Config loaded: {:?}", config
+    );
 
     // Initialize database connection pool
     let db_pool = sqlx::postgres::PgPoolOptions::new()

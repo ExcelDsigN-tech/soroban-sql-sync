@@ -1,14 +1,14 @@
 //! Extraction of contract events from Galexie ledger-close metadata.
 
 use crate::{
-    config::Config,
+    config::BackfillConfig,
     ingest::galexie::{read_file, GalexieStore},
     storage::EventRepository,
     timestamps,
     types::RawEvent,
 };
 use anyhow::{anyhow, Context, Result};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 use stellar_xdr::{
     ContractEvent, ContractEventBody, LedgerCloseMeta, Limits, TransactionEventStage,
     TransactionMeta, WriteXdr,
@@ -289,10 +289,8 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         BackfillCommand::Range { from, to } => (from, to),
     };
-    let dir = std::env::var_os("GALEXIE_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("GALEXIE_DIR environment variable not set"))?;
-    let config = Config::from_env()?;
+    let config = BackfillConfig::from_env()?;
+    let dir = config.galexie_dir.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(config.database_max_connections)
         .connect(&config.database_url)

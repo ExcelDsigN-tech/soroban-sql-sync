@@ -36,7 +36,7 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 | Path | What it does |
 |---|---|
 | `src/main.rs` | Loads `.env`, reads config, opens a connection pool (10 connections), runs migrations, then runs the listener and the API until SIGINT or SIGTERM. Exits non-zero if either fails |
-| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`, `GALEXIE_DIR`, `CORS_ALLOWED_ORIGINS`, `EVENTS_QUERY_TIMEOUT_MS`. The `Debug` output redacts the database URL |
+| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`, `GALEXIE_DIR`, `CORS_ALLOWED_ORIGINS`, `EVENTS_QUERY_TIMEOUT_MS`. The `Debug` output redacts the database URL and the RPC URL (which often carries an API key), and logs only the RPC host. `BackfillConfig::from_env` loads just `DATABASE_URL`, `CONTRACT_IDS` and `GALEXIE_DIR` for `backfill` |
 | `src/types.rs` | Types shared between modules: `RawEvent`, `DecodedEvent`, and the API response shapes |
 | `src/ingest/listener.rs` | `EventListener`: polls `getEvents`, filters to the configured contracts, saves a checkpoint, retries with exponential backoff |
 | `src/ingest/decoder.rs` | `XdrDecoder`: turns a `RawEvent`'s base64 XDR into JSON. `scval_to_json` maps each `ScVal` type |

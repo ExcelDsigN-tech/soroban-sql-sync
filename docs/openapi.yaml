@@ -108,8 +108,8 @@ paths:
           description: >-
             Invalid query: `page` below 1, `page_size` outside 1-500, `from_ledger`
             above `to_ledger`, a negative ledger, or a `page` and `page_size` whose
-            offset overflows. A value that is not a number (such as `page=abc`) is
-            rejected by the web framework with a 400 and a plain-text body instead.
+            offset overflows, or a value that is not a number (such as `page=abc`). Every
+            invalid query value returns this JSON error body.
           headers:
             x-correlation-id:
               $ref: '#/components/headers/CorrelationId'

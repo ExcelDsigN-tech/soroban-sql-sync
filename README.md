@@ -79,7 +79,7 @@ Only the partitions covering the range you want to replay need to be present.
 
 ### Running it
 
-With the same `DATABASE_URL` and `CONTRACT_IDS` used by the service, run:
+With the same `DATABASE_URL` and `CONTRACT_IDS` used by the service, plus `GALEXIE_DIR`, run (`SOROBAN_RPC_URL`, `API_ADDR` and `CORS_ALLOWED_ORIGINS` are not needed):
 
 ```bash
 GALEXIE_DIR=/data/galexie cargo run -- backfill --from 500000 --to 500100
@@ -214,7 +214,7 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 | Variable | Required | Default | Format | Example |
 |----------|----------|---------|--------|---------|
 | `DATABASE_URL` | Yes | — | PostgreSQL connection URL | `postgres://postgres:password@localhost:5432/soroban_sql_sync` |
-| `SOROBAN_RPC_URL` | Yes | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
+| `SOROBAN_RPC_URL` | Yes, for the service (not for `backfill`) | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
 | `CONTRACT_IDS` | Yes | — | Comma-separated `C...` contract strkeys; whitespace is trimmed and empty entries are dropped | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
 | `API_ADDR` | No | `127.0.0.1:3000` | Socket address, `host:port` | `0.0.0.0:3000` |
 | `CORS_ALLOWED_ORIGINS` | No | empty (no CORS headers) | Comma-separated browser origins, each `scheme://host[:port]` without a path, trailing slash or wildcard | `http://localhost:5173,https://dashboard.example.com` |

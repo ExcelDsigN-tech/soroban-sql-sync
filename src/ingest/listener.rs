@@ -478,7 +478,7 @@ impl EventListener {
     /// between polls and the retry backoff.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) -> Result<()> {
         info!(
-            rpc_url = %self.config.soroban_rpc_url,
+            rpc_host = %crate::config::url_host(&self.config.soroban_rpc_url),
             contracts = ?self.config.contract_ids,
             "EventListener starting for contracts"
         );

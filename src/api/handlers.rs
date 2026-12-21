@@ -9,7 +9,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use axum::{
     body::Body,
-    extract::{MatchedPath, Path, Query, State},
+    extract::{rejection::QueryRejection, MatchedPath, Path, Query, State},
     http::{header, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -267,8 +267,16 @@ fn ingestion_state(
 async fn events_by_contract(
     State(state): State<ApiState>,
     Path(contract_id): Path<String>,
-    Query(query): Query<EventQuery>,
+    query: Result<Query<EventQuery>, QueryRejection>,
 ) -> Result<Json<EventListResponse>, ApiError> {
+    // Map a malformed query string (such as `page=abc`) to the JSON error shape
+    // instead of axum's plain-text rejection.
+    let Query(query) = query.map_err(|rejection| {
+        ApiError::BadRequest(format!(
+            "invalid query parameter: {}",
+            rejection.body_text()
+        ))
+    })?;
     let contract_id = contract_id.trim();
     if contract_id.is_empty() {
         return Err(ApiError::BadRequest(
@@ -1036,12 +1044,23 @@ mod tests {
         );
     }
 
-    // axum rejects an unparsable number before the handler runs, so this 400 is
-    // axum's plain-text body, not the documented JSON error shape.
     #[tokio::test]
-    async fn events_route_rejects_a_non_numeric_page() {
-        let response = get_events_status(test_router(vec![]), "page=abc").await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    async fn events_route_returns_json_errors_for_non_numeric_parameters() {
+        for param in ["page", "page_size", "from_ledger", "to_ledger"] {
+            let response = get_events_status(test_router(vec![]), &format!("{param}=abc")).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{param}");
+            assert!(
+                response.headers().contains_key("x-correlation-id"),
+                "{param}: missing x-correlation-id"
+            );
+            let body = json_body(response).await;
+            assert_eq!(body["code"], "bad_request", "{param}");
+            let message = body["error"].as_str().unwrap();
+            assert!(
+                message.starts_with("invalid query parameter:") && message.contains(param),
+                "{param}: {message}"
+            );
+        }
     }
 
     #[tokio::test]
