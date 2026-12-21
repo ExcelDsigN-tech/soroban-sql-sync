@@ -292,11 +292,9 @@ async fn events_by_contract(
     // cancels database work as well as the client response.
     let result = tokio::time::timeout(
         state.events_query_timeout,
-        state.store.events_page_by_contract(
-            contract_id,
-            &filters,
-            state.events_query_timeout,
-        ),
+        state
+            .store
+            .events_page_by_contract(contract_id, &filters, state.events_query_timeout),
     )
     .await
     .map_err(|_| ApiError::Timeout(state.events_query_timeout))?;

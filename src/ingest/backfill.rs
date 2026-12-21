@@ -378,10 +378,7 @@ async fn backfill_range<S: EventSink>(
     let mut resume_from = next_expected;
     let mut pass = 0usize;
 
-    loop {
-        let Ok(pass_from) = u32::try_from(next_expected) else {
-            break;
-        };
+    while let Ok(pass_from) = u32::try_from(next_expected) {
         if pass_from > to {
             break;
         }
@@ -955,16 +952,11 @@ mod tests {
                 // Add an overlapping batch file in the existing partition and a new
                 // file in a newly created partition while the first pass is running.
                 write_ledgers(&appended, "FFFFFF3D", &[194, 195]);
-                let new_partition = appended.0.join("FFFFFF00--196-255");
-                std::fs::create_dir_all(&new_partition).unwrap();
-                let mut metas = Vec::new();
-                for seq in [196] {
-                    metas.push(ledger_close_meta(
-                        seq,
-                        vec![contract_event(CONTRACT_A, b"ev", seq as i64)],
-                    ));
-                }
-                appended.write_batch("FFFFFF00--196-255/FFFFFF3B--196-196.xdr.zst", &metas);
+                write_metas(
+                    &appended.0,
+                    "FFFFFF00--196-255/FFFFFF3B--196-196.xdr.zst",
+                    vec![ledger_with_event(196)],
+                );
                 std::mem::forget(appended);
             })),
         };

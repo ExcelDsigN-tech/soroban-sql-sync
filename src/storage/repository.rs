@@ -31,12 +31,7 @@ fn statement_timeout_ms(remaining: Duration) -> Result<String, QueryTimeoutError
 
 fn map_query_error(err: sqlx::Error) -> anyhow::Error {
     // PostgreSQL SQLSTATE 57014 (`query_canceled`) is raised when `statement_timeout` fires.
-    if err
-        .as_database_error()
-        .and_then(|db| db.code())
-        .as_deref()
-        == Some("57014")
-    {
+    if err.as_database_error().and_then(|db| db.code()).as_deref() == Some("57014") {
         return anyhow::Error::new(QueryTimeoutError);
     }
     err.into()
@@ -129,6 +124,7 @@ impl EventRepository {
     /// Both reads run in one read-only `REPEATABLE READ` transaction, so events
     /// stored by the listener between the two statements cannot make `total`
     /// disagree with the page.
+    #[cfg(test)]
     pub async fn events_page_by_contract_filtered(
         &self,
         contract_id: &str,
@@ -155,8 +151,11 @@ impl EventRepository {
             .await?;
 
         if let Some(deadline) = deadline {
-            set_local_statement_timeout(&mut tx, deadline.saturating_duration_since(Instant::now()))
-                .await?;
+            set_local_statement_timeout(
+                &mut tx,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
         }
 
         let mut count_query = QueryBuilder::<Postgres>::new(
@@ -171,8 +170,11 @@ impl EventRepository {
             .map_err(map_query_error)?;
 
         if let Some(deadline) = deadline {
-            set_local_statement_timeout(&mut tx, deadline.saturating_duration_since(Instant::now()))
-                .await?;
+            set_local_statement_timeout(
+                &mut tx,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
         }
 
         let mut page_query = QueryBuilder::<Postgres>::new(
