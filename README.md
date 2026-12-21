@@ -93,8 +93,11 @@ so repeating a range is safe: existing event IDs are ignored. It never writes
 
 Backfill streams the range: it decodes one Galexie file, stores its events and
 moves on, so memory use does not grow with the range, apart from one file name per
-partition. Only file names are read up front, once; files added to the store
-while a backfill runs may be missed. Each file is
+partition. Each pass surveys file names once up front; if files are appended at
+the tail of the range while a run is in progress, backfill automatically
+resurveys the remaining `next_ledger..=to` range until no new tail files appear.
+Files added behind `next_ledger` to fill an earlier gap are not picked up
+retroactively—rerun `backfill --from <gap_start> --to <gap_end>` for those. Each file is
 logged as it completes (`backfilled file`, with `next_ledger`). Ledgers the
 store does not have are logged as ranges. If a run stops part way, the error
 names the ledger to resume at, for example `resume with --from 500064 --to

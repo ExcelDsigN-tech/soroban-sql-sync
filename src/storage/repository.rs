@@ -3,7 +3,51 @@ use crate::types::{DecodedEvent, RawEvent};
 use anyhow::Result;
 use serde_json::Value;
 use sqlx::{types::Json, PgPool, Postgres, QueryBuilder};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    time::{Duration, Instant},
+};
+
+/// PostgreSQL canceled a statement because the configured query timeout expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryTimeoutError;
+
+impl fmt::Display for QueryTimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PostgreSQL canceled the query due to statement_timeout")
+    }
+}
+
+impl std::error::Error for QueryTimeoutError {}
+
+fn statement_timeout_ms(remaining: Duration) -> Result<String, QueryTimeoutError> {
+    if remaining.is_zero() {
+        return Err(QueryTimeoutError);
+    }
+    let ms = remaining.as_millis().clamp(1, u32::MAX as u128);
+    Ok(ms.to_string())
+}
+
+fn map_query_error(err: sqlx::Error) -> anyhow::Error {
+    // PostgreSQL SQLSTATE 57014 (`query_canceled`) is raised when `statement_timeout` fires.
+    if err.as_database_error().and_then(|db| db.code()).as_deref() == Some("57014") {
+        return anyhow::Error::new(QueryTimeoutError);
+    }
+    err.into()
+}
+
+async fn set_local_statement_timeout(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    remaining: Duration,
+) -> Result<()> {
+    let ms = statement_timeout_ms(remaining).map_err(anyhow::Error::new)?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(ms)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventFilters {
@@ -80,17 +124,45 @@ impl EventRepository {
     /// Both reads run in one read-only `REPEATABLE READ` transaction, so events
     /// stored by the listener between the two statements cannot make `total`
     /// disagree with the page.
+    #[cfg(test)]
     pub async fn events_page_by_contract_filtered(
         &self,
         contract_id: &str,
         filters: &EventFilters,
     ) -> Result<(i64, Vec<ContractEvent>)> {
+        self.events_page_by_contract_filtered_with_timeout(contract_id, filters, None, None)
+            .await
+    }
+
+    /// Variant of [`Self::events_page_by_contract_filtered`] that enforces a
+    /// server-side `SET LOCAL statement_timeout` across the count and page
+    /// queries so PostgreSQL cancels work if `timeout` elapses, and records
+    /// which sub-query is running so a client timeout can name the slow phase
+    /// (#237).
+    pub async fn events_page_by_contract_filtered_with_timeout(
+        &self,
+        contract_id: &str,
+        filters: &EventFilters,
+        timeout: Option<Duration>,
+        phase: Option<&QueryPhaseTracker>,
+    ) -> Result<(i64, Vec<ContractEvent>)> {
+        let deadline = timeout.map(|limit| Instant::now() + limit);
         let mut tx = self.pool.begin().await?;
         // Must be the first statement of the transaction.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
 
+        if let Some(phase) = phase {
+            phase.set(QueryPhase::Count);
+        }
+        if let Some(deadline) = deadline {
+            set_local_statement_timeout(
+                &mut tx,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
+        }
         let mut count_query = QueryBuilder::<Postgres>::new(
             "SELECT COUNT(*) FROM contract_events e WHERE e.contract_id = ",
         );
@@ -99,8 +171,19 @@ impl EventRepository {
         let total = count_query
             .build_query_scalar::<i64>()
             .fetch_one(&mut *tx)
-            .await?;
+            .await
+            .map_err(map_query_error)?;
 
+        if let Some(phase) = phase {
+            phase.set(QueryPhase::Page);
+        }
+        if let Some(deadline) = deadline {
+            set_local_statement_timeout(
+                &mut tx,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
+        }
         let mut page_query = QueryBuilder::<Postgres>::new(
             r#"SELECT e.id, e.event_id, e.ledger_seq, e.tx_hash, e.contract_id, e.event_type,
                       e.topics, e.data,
@@ -123,7 +206,8 @@ impl EventRepository {
         let events = page_query
             .build_query_as::<ContractEvent>()
             .fetch_all(&mut *tx)
-            .await?;
+            .await
+            .map_err(map_query_error)?;
 
         tx.commit().await?;
         Ok((total, events))
@@ -325,7 +409,7 @@ impl EventRepository {
                SET event_type = d.event_type, topics = d.topics, data = d.data
                FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::jsonb[])
                     AS d(id, event_type, topics, data)
-               WHERE e.id = d.id AND e.event_type = 'decode_error' AND e.topics IS NULL"#,
+               WHERE e.id = d.id AND e.event_type = 'decode_error'"#,
         )
         .bind(ids)
         .bind(event_types)
@@ -338,10 +422,64 @@ impl EventRepository {
     }
 }
 
-/// The decoder returns `{topics, value}`. Topics go to the `topics` column as
-/// a JSON string and the value to `data`, as documented in
-/// docs/event-schema.md. Anything else (such as a `decode_error` body with the
-/// error and raw payload) is stored whole in `data`.
+/// The two sub-queries `/events` runs in one snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryPhase {
+    Count,
+    Page,
+}
+
+impl QueryPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueryPhase::Count => "count",
+            QueryPhase::Page => "page",
+        }
+    }
+}
+
+/// Records the sub-query currently in flight, so a timeout in the handler can
+/// report which phase likely caused it (#237).
+#[derive(Debug)]
+pub struct QueryPhaseTracker(std::sync::Mutex<QueryPhase>);
+
+impl Default for QueryPhaseTracker {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(QueryPhase::Count))
+    }
+}
+
+impl QueryPhaseTracker {
+    pub fn set(&self, phase: QueryPhase) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = phase;
+    }
+
+    pub fn current(&self) -> QueryPhase {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Splits decoded event data into the `topics` and `data` columns.
+///
+/// The decoder returns `{topics, value}` for events parsed from an envelope:
+/// topics go to the `topics` column as a JSON string and the value to `data`,
+/// as documented in docs/event-schema.md.
+///
+/// Anything else is stored whole in `data` with `topics = NULL`:
+///
+/// - `decode_error` rows, whose payload contains error metadata rather than
+///   event topics, and
+/// - decoded bare ScVal XDR payloads (valid XDR without envelope wrapping),
+///   which naturally have no topics.
+///
+/// API consumers must therefore treat `topics: null` as valid and must not
+/// assume every row has a topic array. See docs/event-schema.md.
 fn split_topics(data: &Value) -> (Option<String>, &Value) {
     match (data.get("topics"), data.get("value")) {
         (Some(topics), Some(value)) => (Some(topics.to_string()), value),
@@ -367,6 +505,27 @@ fn push_event_filters(query: &mut QueryBuilder<Postgres>, filters: &EventFilters
 mod tests {
     use super::*;
     use crate::ingest::decoder::XdrDecoder;
+
+    #[test]
+    fn split_topics_only_splits_decoded_envelopes() {
+        let envelope = serde_json::json!({
+            "topics": ["transfer"],
+            "value": 25,
+        });
+        assert_eq!(
+            split_topics(&envelope),
+            (Some(r#"["transfer"]"#.to_string()), &serde_json::json!(25))
+        );
+
+        let decode_error = serde_json::json!({
+            "error": "bad xdr",
+            "raw_payload": "AA==",
+        });
+        assert_eq!(split_topics(&decode_error), (None, &decode_error));
+
+        let bare_scval = serde_json::json!({ "value": 25 });
+        assert_eq!(split_topics(&bare_scval), (None, &bare_scval));
+    }
 
     fn raw(event_id: &str, ledger_seq: u64, payload: &str) -> RawEvent {
         RawEvent {
@@ -1003,5 +1162,36 @@ mod tests {
             .map(|event| serde_json::to_value(event).unwrap()["created_at"].clone())
             .collect();
         assert_eq!(returned, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn statement_timeout_ms_rejects_zero_and_clamps_submillisecond() {
+        assert_eq!(statement_timeout_ms(Duration::ZERO), Err(QueryTimeoutError));
+        assert_eq!(
+            statement_timeout_ms(Duration::from_micros(250)),
+            Ok("1".to_string())
+        );
+        assert_eq!(
+            statement_timeout_ms(Duration::from_millis(2500)),
+            Ok("2500".to_string())
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn set_local_statement_timeout_cancels_slow_query(pool: PgPool) {
+        let mut tx = pool.begin().await.unwrap();
+        set_local_statement_timeout(&mut tx, Duration::from_millis(25))
+            .await
+            .unwrap();
+        let err = sqlx::query("SELECT pg_sleep(1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        let mapped = map_query_error(err);
+        assert!(
+            mapped.downcast_ref::<QueryTimeoutError>().is_some(),
+            "expected QueryTimeoutError, got {mapped:?}"
+        );
     }
 }

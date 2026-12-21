@@ -316,15 +316,26 @@ pub async fn run(args: &[String]) -> Result<()> {
         ledgers = summary.ledgers,
         events = summary.events,
         stored = summary.stored,
+        decode_errors = summary.decode_errors,
         "backfill finished"
     );
     Ok(())
 }
 
+/// What one file's sink did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StoreOutcome {
+    /// Events newly inserted (already stored ids are skipped).
+    stored: u64,
+    /// Events decoded into `decode_error` rows and needing a later redecode.
+    decode_errors: u64,
+}
+
 /// Where backfill puts the events of one Galexie file.
 trait EventSink {
-    /// Stores the events and returns how many were new.
-    async fn store(&mut self, events: &[RawEvent]) -> Result<u64>;
+    /// Stores the events and reports how many were new and how many failed
+    /// to decode.
+    async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome>;
 }
 
 struct RepositorySink {
@@ -333,12 +344,23 @@ struct RepositorySink {
 }
 
 impl EventSink for RepositorySink {
-    async fn store(&mut self, events: &[RawEvent]) -> Result<u64> {
+    async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+        let mut decode_errors = 0u64;
         let batch = events
             .iter()
-            .map(|raw| (raw.clone(), self.decoder.decode_non_fatal(raw)))
+            .map(|raw| {
+                let decoded = self.decoder.decode_non_fatal(raw);
+                if decoded.event_type == "decode_error" {
+                    decode_errors += 1;
+                }
+                (raw.clone(), decoded)
+            })
             .collect::<Vec<_>>();
-        self.repository.store_events(&batch).await
+        let stored = self.repository.store_events(&batch).await?;
+        Ok(StoreOutcome {
+            stored,
+            decode_errors,
+        })
     }
 }
 
@@ -349,6 +371,9 @@ struct Summary {
     ledgers: u64,
     events: usize,
     stored: u64,
+    /// Events stored as `decode_error` rows that will need a later redecode
+    /// run.
+    decode_errors: u64,
 }
 
 /// Streams `from..=to` out of the store into `sink`, one file at a time.
@@ -356,6 +381,14 @@ struct Summary {
 /// Files are visited in ledger order. A ledger already seen in an earlier
 /// (overlapping) file is skipped, and missing ledgers are reported as ranges,
 /// so the only per-run state is a counter and memory stays flat.
+///
+/// Because [`GalexieStore::iter_files_in_range`] surveys the directory tree once
+/// at the start of an iteration, files appended to the tail of the range while
+/// a pass is running would otherwise be missed. Whenever a pass processes at
+/// least one file and `next_expected <= to`, `backfill_range` runs a follow-up
+/// pass over `next_expected..=to` until no new tail files are found. Files
+/// added behind `next_expected` (to fill an earlier gap) are not retroactively
+/// picked up and require a targeted rerun.
 async fn backfill_range<S: EventSink>(
     store: &GalexieStore,
     from: u32,
@@ -363,61 +396,93 @@ async fn backfill_range<S: EventSink>(
     contracts: &[String],
     sink: &mut S,
 ) -> Result<Summary> {
-    let files = store.iter_files_in_range(from, to)?;
     let mut summary = Summary::default();
     // The next ledger to store. u64 so `to + 1` cannot overflow at u32::MAX.
     let mut next_expected = u64::from(from);
     // Every ledger before this one has been stored (or is missing from the store).
     let mut resume_from = next_expected;
+    let mut pass = 0usize;
 
-    for (number, file) in files.enumerate() {
-        let file = file?;
-        let resume = |resume_from: u64| {
-            format!(
-                "backfill stopped at {}; ledgers before {resume_from} are stored, \
-                 resume with --from {resume_from} --to {to}",
-                file.path.display()
-            )
-        };
-        let ledgers = read_file(&file, from, to).with_context(|| resume(resume_from))?;
-
-        let mut events = Vec::new();
-        let mut ledger_count = 0u64;
-        for (ledger, meta) in ledgers {
-            let sequence = u64::from(ledger);
-            if sequence < next_expected {
-                tracing::debug!(ledger, path = %file.path.display(), "skipping ledger already read from an earlier file");
-                continue;
-            }
-            warn_missing(next_expected, sequence - 1);
-            let closed_at = ledger_closed_at(&meta).with_context(|| resume(resume_from))?;
-            events.extend(
-                extract_events(&meta, ledger, &closed_at, contracts)
-                    .with_context(|| resume(resume_from))?,
+    while let Ok(pass_from) = u32::try_from(next_expected) {
+        if pass_from > to {
+            break;
+        }
+        if pass > 0 {
+            tracing::info!(
+                pass = pass + 1,
+                from = pass_from,
+                to,
+                "resurveying Galexie store for files added during backfill"
             );
-            ledger_count += 1;
-            next_expected = sequence + 1;
         }
 
-        let stored = sink
-            .store(&events)
-            .await
-            .with_context(|| resume(resume_from))?;
-        resume_from = next_expected;
-        summary.files += 1;
-        summary.ledgers += ledger_count;
-        summary.events += events.len();
-        summary.stored += stored;
-        tracing::info!(
-            file = number + 1,
-            path = %file.path.display(),
-            ledgers = ledger_count,
-            events = events.len(),
-            stored,
-            next_ledger = resume_from,
-            "backfilled file"
-        );
+        let files = store.iter_files_in_range(pass_from, to)?;
+        let mut pass_files = 0usize;
+
+        for file in files {
+            let file = file?;
+            let resume = |resume_from: u64| {
+                format!(
+                    "backfill stopped at {}; ledgers before {resume_from} are stored, \
+                     resume with --from {resume_from} --to {to}",
+                    file.path.display()
+                )
+            };
+            let ledgers = read_file(&file, pass_from, to).with_context(|| resume(resume_from))?;
+
+            let mut events = Vec::new();
+            let mut ledger_count = 0u64;
+            for (ledger, meta) in ledgers {
+                let sequence = u64::from(ledger);
+                if sequence < next_expected {
+                    tracing::debug!(
+                        ledger,
+                        path = %file.path.display(),
+                        "skipping ledger already read from an earlier file"
+                    );
+                    continue;
+                }
+                warn_missing(next_expected, sequence - 1);
+                let closed_at = ledger_closed_at(&meta).with_context(|| resume(resume_from))?;
+                events.extend(
+                    extract_events(&meta, ledger, &closed_at, contracts)
+                        .with_context(|| resume(resume_from))?,
+                );
+                ledger_count += 1;
+                next_expected = sequence + 1;
+            }
+
+            let outcome = sink
+                .store(&events)
+                .await
+                .with_context(|| resume(resume_from))?;
+            let stored = outcome.stored;
+            let decode_errors = outcome.decode_errors;
+            resume_from = next_expected;
+            pass_files += 1;
+            summary.files += 1;
+            summary.ledgers += ledger_count;
+            summary.events += events.len();
+            summary.stored += stored;
+            summary.decode_errors += decode_errors;
+            tracing::info!(
+                file = summary.files,
+                path = %file.path.display(),
+                ledgers = ledger_count,
+                events = events.len(),
+                stored,
+                decode_errors,
+                next_ledger = resume_from,
+                "backfilled file"
+            );
+        }
+
+        if pass_files == 0 {
+            break;
+        }
+        pass += 1;
     }
+
     warn_missing(next_expected, u64::from(to));
     Ok(summary)
 }
@@ -772,7 +837,7 @@ mod tests {
     struct RecordingSink(Vec<Vec<u32>>);
 
     impl EventSink for RecordingSink {
-        async fn store(&mut self, events: &[RawEvent]) -> Result<u64> {
+        async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
             let tags = events
                 .iter()
                 .map(|raw| {
@@ -785,7 +850,10 @@ mod tests {
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.0.push(tags);
-            Ok(events.len() as u64)
+            Ok(StoreOutcome {
+                stored: events.len() as u64,
+                decode_errors: 0,
+            })
         }
     }
 
@@ -833,7 +901,44 @@ mod tests {
                 files: 2,
                 ledgers: 3,
                 events: 3,
-                stored: 3
+                stored: 3,
+                decode_errors: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_summary_counts_decode_errors_per_file() {
+        struct DecodeErrorSink;
+        impl EventSink for DecodeErrorSink {
+            async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+                Ok(StoreOutcome {
+                    stored: 1,
+                    decode_errors: events.len() as u64 - 1,
+                })
+            }
+        }
+
+        let store = TempStore::new("backfill-decode-errors");
+        write_ledgers(&store, "FFFFFF3F", &[192, 193]);
+        let mut sink = DecodeErrorSink;
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            192,
+            193,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            summary,
+            Summary {
+                files: 1,
+                ledgers: 2,
+                events: 2,
+                stored: 1,
+                decode_errors: 1,
             }
         );
     }
@@ -886,6 +991,85 @@ mod tests {
         .unwrap();
         assert_eq!(sink.0, vec![vec![192, 193, 194], vec![195], vec![200]]);
         assert_eq!(summary.ledgers, 5);
+    }
+
+    #[tokio::test]
+    async fn backfill_picks_up_tail_files_added_during_a_run() {
+        struct AppendingSink {
+            inner: RecordingSink,
+            on_first_store: Option<Box<dyn FnOnce() + Send>>,
+        }
+
+        impl EventSink for AppendingSink {
+            async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+                let stored = self.inner.store(events).await?;
+                if let Some(callback) = self.on_first_store.take() {
+                    callback();
+                }
+                Ok(stored)
+            }
+        }
+
+        let store = TempStore::new("backfill-live-append");
+        write_ledgers(&store, "FFFFFF3E", &[193, 194]);
+
+        let store_root = store.0.clone();
+        let mut sink = AppendingSink {
+            inner: RecordingSink::default(),
+            on_first_store: Some(Box::new(move || {
+                let appended = TempStore(store_root);
+                // Add an overlapping batch file in the existing partition and a new
+                // file in a newly created partition while the first pass is running.
+                write_ledgers(&appended, "FFFFFF3D", &[194, 195]);
+                write_metas(
+                    &appended.0,
+                    "FFFFFF00--196-255/FFFFFF3B--196-196.xdr.zst",
+                    vec![ledger_with_event(196)],
+                );
+                std::mem::forget(appended);
+            })),
+        };
+
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            193,
+            196,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.inner.0, vec![vec![193, 194], vec![195], vec![196]]);
+        assert_eq!(
+            summary,
+            Summary {
+                files: 3,
+                ledgers: 4,
+                events: 4,
+                stored: 4,
+                decode_errors: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_stops_rescanning_when_no_new_tail_files_appear() {
+        let store = TempStore::new("backfill-tail-gap");
+        write_ledgers(&store, "FFFFFF3E", &[193, 194]);
+
+        let mut sink = RecordingSink::default();
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            193,
+            200,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0, vec![vec![193, 194]]);
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.ledgers, 2);
     }
 
     /// Backfill ids, hashes, contracts, topics and data for a real testnet
