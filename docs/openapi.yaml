@@ -203,11 +203,14 @@ components:
             $ref: '#/components/schemas/ContractEvent'
     ContractEvent:
       type: object
-      required: [id, ledger_seq, tx_hash, contract_id, event_type, topics, data, created_at]
+      required: [id, event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data, ledger_closed_at, created_at]
       properties:
         id:
           type: integer
           format: int64
+        event_id:
+          type: [string, 'null']
+          description: RPC event id (for example `0000000123456-0000000001`), when known.
         ledger_seq:
           type: integer
           format: int64
@@ -222,11 +225,17 @@ components:
           description: JSON array of topics, encoded as a string.
         data:
           description: Decoded event payload; any JSON value, or null.
+        ledger_closed_at:
+          type: [string, 'null']
+          format: date-time
+          description: Ledger close time. Null when the source ledger timestamp is unknown or a legacy placeholder.
         created_at:
           type: string
           format: date-time
+          description: When the indexer inserted the row.
       example:
         id: 1
+        event_id: '0000000123456-0000000001'
         ledger_seq: 123456
         tx_hash: abc123
         contract_id: CCONTRACT...
@@ -234,7 +243,8 @@ components:
         topics: '["transfer"]'
         data:
           amount: '10000000'
-        created_at: '2026-01-01T00:00:00Z'
+        ledger_closed_at: '2026-01-01T00:00:00Z'
+        created_at: '2026-01-01T00:00:05Z'
     Error:
       type: object
       required: [error, code]

@@ -39,15 +39,21 @@ impl EventRepository {
         filters: &EventFilters,
     ) -> Result<Vec<ContractEvent>> {
         let mut query = QueryBuilder::<Postgres>::new(
-            r#"SELECT id, ledger_seq, tx_hash, contract_id, event_type,
-                      topics, data, created_at
-               FROM contract_events
-               WHERE contract_id = "#,
+            r#"SELECT e.id, e.event_id, e.ledger_seq, e.tx_hash, e.contract_id, e.event_type,
+                      e.topics, e.data,
+                      CASE
+                          WHEN l.hash IS NULL OR l.hash NOT LIKE 'ledger-%' THEN l.timestamp
+                          ELSE NULL
+                      END AS ledger_closed_at,
+                      e.created_at
+               FROM contract_events e
+               LEFT JOIN ledgers l ON l.sequence = e.ledger_seq
+               WHERE e.contract_id = "#,
         );
         query.push_bind(contract_id);
         push_event_filters(&mut query, filters);
         query
-            .push(" ORDER BY ledger_seq DESC, id DESC LIMIT ")
+            .push(" ORDER BY e.ledger_seq DESC, e.id DESC LIMIT ")
             .push_bind(filters.limit)
             .push(" OFFSET ")
             .push_bind(filters.offset);
@@ -65,7 +71,7 @@ impl EventRepository {
         filters: &EventFilters,
     ) -> Result<i64> {
         let mut query = QueryBuilder::<Postgres>::new(
-            "SELECT COUNT(*) FROM contract_events WHERE contract_id = ",
+            "SELECT COUNT(*) FROM contract_events e WHERE e.contract_id = ",
         );
         query.push_bind(contract_id);
         push_event_filters(&mut query, filters);
@@ -237,15 +243,15 @@ fn split_topics(data: &Value) -> (Option<String>, &Value) {
 
 fn push_event_filters(query: &mut QueryBuilder<Postgres>, filters: &EventFilters) {
     if let Some(from_ledger) = filters.from_ledger {
-        query.push(" AND ledger_seq >= ").push_bind(from_ledger);
+        query.push(" AND e.ledger_seq >= ").push_bind(from_ledger);
     }
 
     if let Some(to_ledger) = filters.to_ledger {
-        query.push(" AND ledger_seq <= ").push_bind(to_ledger);
+        query.push(" AND e.ledger_seq <= ").push_bind(to_ledger);
     }
 
     if let Some(event_type) = filters.event_type.as_deref() {
-        query.push(" AND event_type = ").push_bind(event_type);
+        query.push(" AND e.event_type = ").push_bind(event_type);
     }
 }
 

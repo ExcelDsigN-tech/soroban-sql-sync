@@ -10,6 +10,8 @@ use thiserror::Error;
 pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
     #[error("Internal server error: {0}")]
     Internal(#[from] anyhow::Error),
 }
@@ -26,6 +28,7 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(message) => {
                 (StatusCode::BAD_REQUEST, "bad_request", message.clone())
             }
+            ApiError::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message.clone()),
             ApiError::Internal(error) => {
                 tracing::error!(?error, "internal API error");
                 (

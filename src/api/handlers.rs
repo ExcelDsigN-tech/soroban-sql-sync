@@ -130,6 +130,7 @@ pub fn create_router_with_store(
         // Only runs for matched routes, where the route pattern is known; that keeps the
         // `route` label to a handful of values however many contract ids are requested.
         .route_layer(middleware::from_fn(http_metrics_middleware))
+        .fallback(not_found)
         // Inside the correlation-id layer, so a 500 from a panic is logged and
         // carries the header like any other response.
         .layer(CatchPanicLayer::custom(panic_response))
@@ -181,6 +182,10 @@ async fn metrics() -> impl IntoResponse {
         )],
         METRICS.render(),
     )
+}
+
+async fn not_found() -> ApiError {
+    ApiError::NotFound("route not found".to_string())
 }
 
 async fn http_metrics_middleware(request: Request<Body>, next: Next) -> Response {
@@ -545,12 +550,14 @@ mod tests {
     fn event(id: i64, contract_id: &str, ledger_seq: i64, event_type: &str) -> ContractEvent {
         ContractEvent {
             id,
+            event_id: Some(format!("evt-{id}")),
             ledger_seq,
             tx_hash: format!("tx-{id}"),
             contract_id: contract_id.to_string(),
             event_type: Some(event_type.to_string()),
             topics: Some("[\"transfer\"]".to_string()),
             data: Some(serde_json::json!({ "amount": id })),
+            ledger_closed_at: Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()),
             created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
         }
     }

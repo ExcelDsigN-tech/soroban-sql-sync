@@ -274,13 +274,15 @@ Example response:
   "events": [
     {
       "id": 1,
+      "event_id": "0000000123456-0000000001",
       "ledger_seq": 123456,
       "tx_hash": "abc123",
       "contract_id": "CCONTRACT...",
       "event_type": "transfer",
       "topics": "[\"transfer\"]",
       "data": { "amount": "10000000" },
-      "created_at": "2026-01-01T00:00:00Z"
+      "ledger_closed_at": "2026-01-01T00:00:00Z",
+      "created_at": "2026-01-01T00:00:05Z"
     }
   ]
 }
@@ -313,6 +315,8 @@ Error responses use a consistent JSON shape:
   "code": "bad_request"
 }
 ```
+
+Unknown routes return the same JSON shape with `code: "not_found"` and status `404`.
 
 Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs. The value is accepted only when it is 1 to 128 characters of `[A-Za-z0-9._-]`; any other value is ignored and a new id is generated.
 
