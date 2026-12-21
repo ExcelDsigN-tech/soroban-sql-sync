@@ -145,6 +145,7 @@ pub fn create_router_with_store(
         // Only runs for matched routes, where the route pattern is known; that keeps the
         // `route` label to a handful of values however many contract ids are requested.
         .route_layer(middleware::from_fn(http_metrics_middleware))
+        .fallback(not_found)
         // Inside the correlation-id layer, so a 500 from a panic is logged and
         // carries the header like any other response.
         .layer(CatchPanicLayer::custom(panic_response))
@@ -196,6 +197,10 @@ async fn metrics() -> impl IntoResponse {
         )],
         METRICS.render(),
     )
+}
+
+async fn not_found() -> ApiError {
+    ApiError::NotFound("route not found".to_string())
 }
 
 async fn http_metrics_middleware(request: Request<Body>, next: Next) -> Response {
@@ -642,12 +647,14 @@ mod tests {
     fn event(id: i64, contract_id: &str, ledger_seq: i64, event_type: &str) -> ContractEvent {
         ContractEvent {
             id,
+            event_id: Some(format!("evt-{id}")),
             ledger_seq,
             tx_hash: format!("tx-{id}"),
             contract_id: contract_id.to_string(),
             event_type: Some(event_type.to_string()),
             topics: Some("[\"transfer\"]".to_string()),
             data: Some(serde_json::json!({ "amount": id })),
+            ledger_closed_at: Some(datetime!(2026-01-01 00:00 UTC)),
             created_at: datetime!(2026-01-01 00:00 UTC),
         }
     }
@@ -857,6 +864,49 @@ mod tests {
         assert_eq!(body["events"].as_array().unwrap().len(), 2);
         // One combined call supplies both the total and the page.
         assert_eq!(page_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn events_route_returns_event_id_and_ledger_close_time() {
+        let response = test_router(vec![event(7, "contract-a", 123, "transfer")])
+            .oneshot(
+                Request::builder()
+                    .uri("/events/contract-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let event = &body["events"][0];
+        assert_eq!(event["event_id"], "evt-7");
+        assert_eq!(event["ledger_closed_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(event["created_at"], "2026-01-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn unknown_routes_return_json_404_with_the_error_shape() {
+        let response = test_router(vec![])
+            .oneshot(
+                Request::builder()
+                    .uri("/not-a-route")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().contains_key("x-correlation-id"));
+        assert_eq!(
+            json_body(response).await,
+            serde_json::json!({
+                "error": "route not found",
+                "code": "not_found",
+            })
+        );
     }
 
     #[tokio::test]

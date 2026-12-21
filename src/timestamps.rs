@@ -36,9 +36,35 @@ pub fn serialize<S: Serializer>(at: &OffsetDateTime, serializer: S) -> Result<S:
 /// Accepts any RFC 3339 offset and returns the same instant in UTC.
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<OffsetDateTime, D::Error> {
     let text = String::deserialize(deserializer)?;
-    OffsetDateTime::parse(&text, &Rfc3339)
-        .map(|at| at.to_offset(UtcOffset::UTC))
-        .map_err(de::Error::custom)
+    parse_rfc3339(&text).map_err(de::Error::custom)
+}
+
+fn parse_rfc3339(text: &str) -> Result<OffsetDateTime, time::error::Parse> {
+    OffsetDateTime::parse(text, &Rfc3339).map(|at| at.to_offset(UtcOffset::UTC))
+}
+
+/// For `#[serde(with = "crate::timestamps::option")]`: null when absent, and
+/// otherwise the same RFC 3339 format as a required timestamp.
+pub mod option {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        at: &Option<OffsetDateTime>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match at {
+            Some(at) => super::serialize(at, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<OffsetDateTime>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|text| super::parse_rfc3339(&text).map_err(de::Error::custom))
+            .transpose()
+    }
 }
 
 #[cfg(test)]

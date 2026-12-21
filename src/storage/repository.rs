@@ -164,7 +164,7 @@ impl EventRepository {
             .await?;
         }
         let mut count_query = QueryBuilder::<Postgres>::new(
-            "SELECT COUNT(*) FROM contract_events WHERE contract_id = ",
+            "SELECT COUNT(*) FROM contract_events e WHERE e.contract_id = ",
         );
         count_query.push_bind(contract_id);
         push_event_filters(&mut count_query, filters);
@@ -185,15 +185,21 @@ impl EventRepository {
             .await?;
         }
         let mut page_query = QueryBuilder::<Postgres>::new(
-            r#"SELECT id, ledger_seq, tx_hash, contract_id, event_type,
-                      topics, data, created_at
-               FROM contract_events
-               WHERE contract_id = "#,
+            r#"SELECT e.id, e.event_id, e.ledger_seq, e.tx_hash, e.contract_id, e.event_type,
+                      e.topics, e.data,
+                      CASE
+                          WHEN l.hash IS NULL OR l.hash NOT LIKE 'ledger-%' THEN l.timestamp
+                          ELSE NULL
+                      END AS ledger_closed_at,
+                      e.created_at
+               FROM contract_events e
+               LEFT JOIN ledgers l ON l.sequence = e.ledger_seq
+               WHERE e.contract_id = "#,
         );
         page_query.push_bind(contract_id);
         push_event_filters(&mut page_query, filters);
         page_query
-            .push(" ORDER BY ledger_seq DESC, id DESC LIMIT ")
+            .push(" ORDER BY e.ledger_seq DESC, e.id DESC LIMIT ")
             .push_bind(filters.limit)
             .push(" OFFSET ")
             .push_bind(filters.offset);
@@ -483,15 +489,15 @@ fn split_topics(data: &Value) -> (Option<String>, &Value) {
 
 fn push_event_filters(query: &mut QueryBuilder<Postgres>, filters: &EventFilters) {
     if let Some(from_ledger) = filters.from_ledger {
-        query.push(" AND ledger_seq >= ").push_bind(from_ledger);
+        query.push(" AND e.ledger_seq >= ").push_bind(from_ledger);
     }
 
     if let Some(to_ledger) = filters.to_ledger {
-        query.push(" AND ledger_seq <= ").push_bind(to_ledger);
+        query.push(" AND e.ledger_seq <= ").push_bind(to_ledger);
     }
 
     if let Some(event_type) = filters.event_type.as_deref() {
-        query.push(" AND event_type = ").push_bind(event_type);
+        query.push(" AND e.event_type = ").push_bind(event_type);
     }
 }
 
@@ -596,6 +602,50 @@ mod tests {
             .unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(repo.get_latest_ledger().await.unwrap(), Some(121));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn a_failing_batch_store_leaves_the_old_checkpoint_and_stores_nothing(pool: PgPool) {
+        let repo = EventRepository::new(pool.clone());
+        let old_checkpoint = SyncCheckpoint {
+            last_ledger: 100,
+            cursor: Some("cursor-100".to_string()),
+        };
+        repo.store_batch(&[], Some(&old_checkpoint)).await.unwrap();
+
+        let decoder = XdrDecoder::new();
+        let first = raw("0000000101-0000000001", 101, "not-valid-xdr");
+        let mut second = raw("0000000102-0000000001", 102, "not-valid-xdr");
+        second.ledger_closed_at = "not-a-time".to_string();
+        let batch: Vec<(RawEvent, DecodedEvent)> = [first, second]
+            .into_iter()
+            .map(|raw| {
+                let decoded = decoder.decode_non_fatal(&raw);
+                (raw, decoded)
+            })
+            .collect();
+        let newer_checkpoint = SyncCheckpoint {
+            last_ledger: 102,
+            cursor: Some("cursor-102".to_string()),
+        };
+
+        assert!(repo
+            .store_batch(&batch, Some(&newer_checkpoint))
+            .await
+            .is_err());
+        assert_eq!(repo.load_checkpoint().await.unwrap(), Some(old_checkpoint));
+
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contract_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+        let ledgers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledgers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ledgers, 0);
     }
 
     // ── filter, ordering, and paging tests (#153) ────────────────────────────
@@ -984,6 +1034,55 @@ mod tests {
             events.iter().map(|e| e.id).collect::<Vec<_>>(),
             expected.iter().map(|e| e.id).collect::<Vec<_>>()
         );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn events_include_rpc_event_id_and_ledger_close_time(pool: PgPool) {
+        let event_ids = seed_events(&pool, "CMETA1", 400, 2).await;
+        // A pre-migration placeholder ledger attached to an event must report
+        // no ledger close time because its timestamp is not the real one.
+        sqlx::query(
+            "INSERT INTO ledgers (sequence, hash, timestamp)
+             VALUES (999, 'ledger-999', '2026-02-02T03:04:05Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO contract_events
+                 (event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data)
+             VALUES ('legacy-999', 999, 'tx-999', 'CMETA1', 'transfer', NULL, '{}'::jsonb)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repo = EventRepository::new(pool);
+        let filters = EventFilters {
+            limit: 10,
+            ..Default::default()
+        };
+        let (_, events) = repo
+            .events_page_by_contract_filtered("CMETA1", &filters)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 3);
+
+        let legacy = events
+            .iter()
+            .find(|event| event.event_id.as_deref() == Some("legacy-999"))
+            .expect("legacy event is returned");
+        assert_eq!(legacy.ledger_closed_at, None);
+
+        for event in events
+            .iter()
+            .filter(|event| event.event_id.as_deref() != Some("legacy-999"))
+        {
+            let event_id = event.event_id.as_deref().expect("RPC event id is returned");
+            assert!(event_ids.iter().any(|id| id == event_id), "{event_id}");
+            assert!(event.ledger_closed_at.is_some(), "{event_id}");
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]
