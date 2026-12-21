@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import { configuredContracts, isContractId, PAGE_SIZES, type ContractEvent } from '../api';
 import { useEvents } from '../useEvents';
 
@@ -57,6 +57,13 @@ export function EventsTable({
   };
 
   const pages = state.kind === 'ready' ? pageCount(state.page.total, state.page.page_size) : 1;
+  const readyPage = state.kind === 'ready' ? state.page.page : null;
+
+  // A refresh can shrink the total while the user is on a high page. Move to the
+  // last valid page so its events load, instead of stranding them on an empty one.
+  useEffect(() => {
+    if (readyPage !== null && readyPage > pages) setPage(pages);
+  }, [readyPage, pages]);
 
   return (
     <section aria-labelledby={`${listId}-title`} aria-busy={state.kind === 'loading'} className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
@@ -112,7 +119,7 @@ export function EventsTable({
           <p data-testid="events-empty" className="rounded border border-dashed border-slate-300 p-3 text-sm text-slate-600">
             {state.page.total === 0
               ? 'No events indexed for this contract yet.'
-              : `No events on page ${state.page.page}. There are ${pages} page(s).`}
+              : `No events on page ${Math.min(state.page.page, pages)}. There are ${pages} page(s).`}
           </p>
         )}
         {state.kind === 'ready' && state.page.events.length > 0 && <EventRows events={state.page.events} />}
@@ -124,7 +131,7 @@ export function EventsTable({
             Previous
           </button>
           <span>
-            Page {state.page.page} of {pages} · {state.page.total.toLocaleString('en-US')} events
+            Page {Math.min(state.page.page, pages)} of {pages} · {state.page.total.toLocaleString('en-US')} events
           </span>
           <button type="button" onClick={() => setPage((p) => p + 1)} disabled={page >= pages} className="rounded border border-slate-300 px-2 py-1 disabled:opacity-40">
             Next

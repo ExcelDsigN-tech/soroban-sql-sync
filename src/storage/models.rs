@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ContractEvent {
@@ -13,7 +14,9 @@ pub struct ContractEvent {
     pub topics: Option<String>,
     pub data: Option<serde_json::Value>,
     /// When the ledger closed (from `ledgers.timestamp`), when known.
-    pub ledger_closed_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(with = "crate::timestamps::option")]
+    pub ledger_closed_at: Option<OffsetDateTime>,
     /// When this row was inserted by the indexer.
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::timestamps")]
+    pub created_at: OffsetDateTime,
 }

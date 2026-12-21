@@ -4,4 +4,4 @@ pub mod models;
 pub mod repository;
 
 pub use models::ContractEvent;
-pub use repository::{EventFilters, EventRepository, SyncCheckpoint};
+pub use repository::{EventFilters, EventRepository, Redecoded, SyncCheckpoint};

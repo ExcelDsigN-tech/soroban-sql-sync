@@ -36,10 +36,11 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 | Path | What it does |
 |---|---|
 | `src/main.rs` | Loads `.env`, reads config, opens a connection pool (10 connections), runs migrations, then runs the listener and the API until SIGINT or SIGTERM. Exits non-zero if either fails |
-| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`, `GALEXIE_DIR`, `CORS_ALLOWED_ORIGINS`. The `Debug` output redacts the database URL |
+| `src/config.rs` | `Config::from_env`: `DATABASE_URL`, `SOROBAN_RPC_URL`, `CONTRACT_IDS`, `API_ADDR`, `GALEXIE_DIR`, `CORS_ALLOWED_ORIGINS`, `EVENTS_QUERY_TIMEOUT_MS`. The `Debug` output redacts the database URL and the RPC URL (which often carries an API key), and logs only the RPC host. `BackfillConfig::from_env` loads just `DATABASE_URL`, `CONTRACT_IDS` and `GALEXIE_DIR` for `backfill` |
 | `src/types.rs` | Types shared between modules: `RawEvent`, `DecodedEvent`, and the API response shapes |
 | `src/ingest/listener.rs` | `EventListener`: polls `getEvents`, filters to the configured contracts, saves a checkpoint, retries with exponential backoff |
 | `src/ingest/decoder.rs` | `XdrDecoder`: turns a `RawEvent`'s base64 XDR into JSON. `scval_to_json` maps each `ScVal` type |
+| `src/ingest/redecode.rs` | The `redecode` command: decodes stored `decode_error` rows again |
 | `src/storage/models.rs` | Row structs for the three tables |
 | `src/storage/repository.rs` | `EventRepository`: `store_events` for ingestion, and the read queries the API uses, with filters built by `QueryBuilder` |
 | `src/api/handlers.rs` | Router, `/health`, `/events/{contract_id}`, query validation, CORS, panic and correlation-id middleware |
@@ -58,15 +59,23 @@ The pipeline runs end to end: the binary runs migrations, then the listener and 
 5. **Failures.** RPC errors back off exponentially from 1 to 30 seconds and the loop continues. `decode_non_fatal` never fails: an event it cannot decode becomes `event_type = "decode_error"` with the error and the raw payload, so one bad event cannot stop ingestion.
 6. **Write.** `EventRepository::store_batch` writes the batch and the checkpoint in one transaction: a `ledgers` row per ledger (sequence and close time; `getEvents` gives no hash, so it stays null), then each event keyed by its RPC event id with `ON CONFLICT DO NOTHING`. Topics go to `topics` as a JSON array and the value to `data`. If the write fails, the checkpoint is not saved and the batch is fetched again; events already stored are skipped.
 
-How values are encoded (128-bit integers as decimal strings, bytes as hex, addresses as strkeys) is specified in [docs/event-schema.md](./docs/event-schema.md).
+How values are encoded (64-bit and 128-bit integers as decimal strings, bytes as hex, addresses as strkeys) is specified in [docs/event-schema.md](./docs/event-schema.md).
 
 ## Read path
 
 `create_router` wraps an `EventRepository` in the `EventStore` trait. Handlers only see the trait, so route tests run against an in-memory `FakeStore` without a database.
 
-`GET /events/{contract_id}` validates the query first (`page` at least 1, `page_size` 1 to 500, `from_ledger` not above `to_ledger`, no offset overflow), then runs a filtered select and a matching count. Every response carries an `x-correlation-id` header, taken from the request or generated, and errors use one JSON shape: `{error, code}`.
+`GET /events/{contract_id}` validates the query first (`page` at least 1, `page_size` 1 to 500, `from_ledger` not above `to_ledger`, no offset overflow), then runs a matching count and a filtered select. Both share one deadline, `EVENTS_QUERY_TIMEOUT_MS`; when it runs out the answer is a 503 with `code: "timeout"`. Every response carries an `x-correlation-id` header, taken from the request or generated, and errors use one JSON shape: `{error, code}`.
 
 `GET /health` runs `SELECT 1` with a 2 second timeout and answers 503 if it fails. Ingestion is `stopped` when the listener is not running in this process (`ListenerStatus`), `stalled` when `sync_state.updated_at` is more than 60 seconds old, and otherwise `running`.
+
+### Reading a Galexie store
+
+`FilesInRange` (`src/ingest/galexie.rs`) yields the files in ledger order. It
+reads every directory of the store once up front to find each one's first
+matching file, then lists a directory only when that file is due. Memory is
+bounded by one entry per directory with matching files plus at most 65,536 file
+names for the partition being read.
 
 ### Backfill and live ingestion
 
@@ -77,19 +86,23 @@ ledger/transaction/operation/event position, and the database conflict rule
 makes replaying a range idempotent. Backfill does not update `sync_state`, so it
 cannot move or overwrite the live listener checkpoint.
 
+### Re-decoding
+
+The `redecode` command (`src/ingest/redecode.rs`) walks the `decode_error` rows once in `id` order, 500 at a time, and runs each `data.raw_payload` through the current decoder. Paging by `id` instead of re-querying from the start means rows that still fail cannot be read in a loop. Rows that decode are updated with the same topics/value split as at ingestion; the others are not written to.
+
 ## Database
 
 Defined in `migrations/`; documented in [migrations/README.md](./migrations/README.md).
 
 - `ledgers`: one row per ledger that has stored events, unique on `sequence`. `hash` is null for rows written by ingestion.
-- `contract_events`: one row per event, unique on the RPC `event_id`, with decoded `data` as `JSONB`. It references `ledgers(sequence)`, so a ledger row must exist before its events are written. Indexed on contract, ledger, type, creation time and `(contract_id, ledger_seq DESC, id DESC)` for the latest-events-by-contract query.
+- `contract_events`: one row per event, unique on the RPC `event_id`, with decoded `data` as `JSONB`. It references `ledgers(sequence)`, so a ledger row must exist before its events are written. Indexed on contract, ledger, type, creation time and `(contract_id, ledger_seq DESC, id DESC)` for the latest-events-by-contract query. The plain contract index stays because the count behind `total` uses it; see [docs/events-index-plans.md](./docs/events-index-plans.md).
 - `transaction_meta`: reserved for per-transaction data; nothing writes to it yet.
 - `sync_state`: the listener's checkpoint, one row: the RPC paging `cursor` and the `last_ledger` it points into.
 
 ## Design decisions
 
 - **One binary, one database.** The goal is a self-hosted indexer with as little setup as possible: no queue, no cache, no second service.
-- **Decode failures are data, not errors.** Losing a whole batch to one unexpected `ScVal` is worse than storing a `decode_error` row that can be reprocessed later.
+- **Decode failures are data, not errors.** Losing a whole batch to one unexpected `ScVal` is worse than storing a `decode_error` row that can be reprocessed later with `redecode`.
 - **Store JSON, not columns per event type.** Contracts define their own events, so the schema cannot know their fields. `JSONB` keeps them queryable with plain SQL.
 - **The API depends on a trait, not on sqlx.** This keeps route tests fast and database-free.
 

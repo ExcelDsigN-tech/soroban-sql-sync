@@ -7,7 +7,7 @@ A small, self-hosted Soroban event indexer written in Rust.
 Point it at a Soroban RPC endpoint and a list of contract IDs, and it writes those contracts' events into your own PostgreSQL database, where you can query them with plain SQL.
 
 > **Status: early development.** The pipeline runs end to end: the listener reads events from the RPC, decodes them, stores them in PostgreSQL without duplicates, and the REST API serves them.
-> Known gap: events with newer address types are stored as `decode_error` until the XDR upgrade ([#32](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/32)). See [ROADMAP.md](./ROADMAP.md).
+> Events an older version stored as `decode_error` can be decoded again with [`redecode`](#re-decoding-stored-events). See [ROADMAP.md](./ROADMAP.md).
 
 ## Why
 
@@ -17,7 +17,7 @@ A dApp that needs event history, analytics or a dashboard has to store events it
 Soroban SQL Sync aims to do that one job with as little setup as possible:
 
 - **Self-hosted.** Runs next to your own Postgres. No hosted service, no API keys beyond your RPC provider.
-- **Plain SQL.** Events land in ordinary tables (`ledgers`, `contract_events`, `transaction_meta`), so any SQL client, BI tool or backend can read them.
+- **Plain SQL.** Events land in ordinary tables (`ledgers` and `contract_events`; `transaction_meta` is reserved and currently unused), so any SQL client, BI tool or backend can read them.
 - **Configured by environment.** A database URL, an RPC URL and a list of contract IDs.
 
 ### When to use something else
@@ -79,7 +79,7 @@ Only the partitions covering the range you want to replay need to be present.
 
 ### Running it
 
-With the same `DATABASE_URL` and `CONTRACT_IDS` used by the service, run:
+With the same `DATABASE_URL` and `CONTRACT_IDS` used by the service, plus `GALEXIE_DIR`, run (`SOROBAN_RPC_URL`, `API_ADDR` and `CORS_ALLOWED_ORIGINS` are not needed):
 
 ```bash
 GALEXIE_DIR=/data/galexie cargo run -- backfill --from 500000 --to 500100
@@ -92,7 +92,9 @@ so repeating a range is safe: existing event IDs are ignored. It never writes
 `sync_state`, allowing the live listener to continue from its own checkpoint.
 
 Backfill streams the range: it decodes one Galexie file, stores its events and
-moves on, so memory use stays the same however long the range is. Each file is
+moves on, so memory use does not grow with the range, apart from one file name per
+partition. Only file names are read up front, once; files added to the store
+while a backfill runs may be missed. Each file is
 logged as it completes (`backfilled file`, with `next_ledger`). Ledgers the
 store does not have are logged as ranges. If a run stops part way, the error
 names the ledger to resume at, for example `resume with --from 500064 --to
@@ -102,6 +104,34 @@ does no harm.
 Backfilled events get the same IDs `getEvents` gives them. This covers
 protocol 23 fee and refund events (`BeforeAllTxs`, `AfterTx` and `AfterAllTxs`)
 and events from pre-protocol-23 `TransactionMeta` V3 ledgers.
+
+## Re-decoding stored events
+
+An event the decoder cannot read is stored with `event_type = 'decode_error'`,
+and its original payload is kept in `data.raw_payload`. After an upgrade that
+teaches the decoder new types, decode those rows again:
+
+```bash
+cargo run -- redecode                         # from source
+docker compose run --rm app redecode          # with Docker Compose
+```
+
+It needs the same environment as the service (`DATABASE_URL`, `SOROBAN_RPC_URL`
+and `CONTRACT_IDS`), applies pending migrations, and covers every contract in the
+database. The RPC is not contacted.
+
+The command reads the rows in batches of 500. Rows that now decode get the
+`event_type`, `topics` and `data` they would have had at ingestion. Rows that
+still fail are left as they are, and each one is logged with its `id` and the
+reason. It ends with a count of both:
+
+```text
+redecode finished: 42 fixed, 3 still failing
+```
+
+Each batch is saved before the next is read, so an interrupted run can simply be
+started again. Running it twice changes nothing the second time, and it is safe
+while the service is running.
 
 ## Stack
 
@@ -184,7 +214,7 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 | Variable | Required | Default | Format | Example |
 |----------|----------|---------|--------|---------|
 | `DATABASE_URL` | Yes | — | PostgreSQL connection URL | `postgres://postgres:password@localhost:5432/soroban_sql_sync` |
-| `SOROBAN_RPC_URL` | Yes | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
+| `SOROBAN_RPC_URL` | Yes, for the service (not for `backfill`) | — | Soroban RPC endpoint URL | `https://soroban-testnet.stellar.org` |
 | `CONTRACT_IDS` | Yes | — | Comma-separated `C...` contract strkeys; whitespace is trimmed and empty entries are dropped | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
 | `API_ADDR` | No | `127.0.0.1:3000` | Socket address, `host:port` | `0.0.0.0:3000` |
 | `CORS_ALLOWED_ORIGINS` | No | empty (no CORS headers) | Comma-separated browser origins, each `scheme://host[:port]` without a path, trailing slash or wildcard | `http://localhost:5173,https://dashboard.example.com` |
@@ -192,6 +222,7 @@ Every setting is read from the environment by `src/config.rs`. [`.env.example`](
 | `POLL_INTERVAL_MS` | No | `5000` | Listener poll interval in milliseconds; must be at least 1 | `1500` |
 | `RPC_BATCH_LIMIT` | No | `100` | `getEvents` page size, 1 to 10000 | `250` |
 | `DATABASE_MAX_CONNECTIONS` | No | `10` | PostgreSQL pool size; must be at least 2 | `4` |
+| `EVENTS_QUERY_TIMEOUT_MS` | No | `30000` | How long one `GET /events` request may wait for the database, in milliseconds, 1 to 600000. Covers its count and page queries together; when it runs out the API answers `503` with `code: "timeout"` | `5000` |
 | `RUST_LOG` | No | `info` | `tracing` filter level | `info` |
 
 A missing `DATABASE_URL`, `SOROBAN_RPC_URL` or `CONTRACT_IDS` stops start-up with an error that names the variable, and `CONTRACT_IDS` must contain at least one ID; a list of only commas is rejected. Each contract ID must be a `C...` strkey, or start-up fails with a message that names the bad value. `API_ADDR` must parse as a socket address and every entry in `CORS_ALLOWED_ORIGINS` must be an origin, or start-up fails.
@@ -209,6 +240,27 @@ Run the same checks CI runs:
 ./scripts/ci-local.sh full   # all + migrations (needs PostgreSQL and sqlx-cli)
 ./scripts/ci-local.sh fix    # apply cargo fmt and clippy fixes
 ```
+
+## Load testing
+
+`scripts/load-test.sh` seeds PostgreSQL with synthetic events for 10, 100 and
+1000 contracts, then reports ingest throughput and `GET /events` p50/p95
+latency for each tier. It is a manual benchmark and is **not** run in CI.
+
+Prerequisites: `psql` and `curl` on `PATH`, a migrated PostgreSQL database
+(`DATABASE_URL`) and a running API (`API_URL`, default `http://127.0.0.1:3000`).
+
+```bash
+DATABASE_URL=postgres://postgres:password@localhost:5432/soroban_sql_sync \
+API_URL=http://127.0.0.1:3000 \
+./scripts/load-test.sh
+```
+
+Tunables (environment variables): `CONTRACT_COUNTS` (default `10 100 1000`),
+`EVENTS_PER_CONTRACT` (100), `SAMPLE_REQUESTS` (50), `BATCH_SIZE` (500) and
+`LEDGER_START` (3900000000). Rows it creates use `CLOADTEST*` contract IDs and
+are removed afterwards. See [docs/load-test-results.md](./docs/load-test-results.md)
+for the results table and known limits.
 
 ## REST API
 
@@ -318,6 +370,14 @@ Error responses use a consistent JSON shape:
 
 Unknown routes return the same JSON shape with `code: "not_found"` and status `404`.
 
+| Status | `code` | When |
+|--------|--------|------|
+| `400` | `bad_request` | A query parameter is out of range |
+| `500` | `internal_error` | A database error or a bug in the handler. The cause is logged, not returned |
+| `503` | `timeout` | The database did not answer a `GET /events` request within `EVENTS_QUERY_TIMEOUT_MS`. Narrow the filters or try again later |
+
+`GET /health` also answers `503` when the database is unavailable, with its usual health body instead of this shape.
+
 Every response carries an `x-correlation-id` header. Send your own value in that header to trace a request through the logs. The value is accepted only when it is 1 to 128 characters of `[A-Za-z0-9._-]`; any other value is ignored and a new id is generated.
 
 ### Calling the API from a browser
@@ -341,7 +401,7 @@ contracts/
 migrations/      SQL migrations
 Dockerfile, docker-compose.yml
                  container image and local setup with PostgreSQL
-docs/            event schema spec (event-schema.md)
+docs/            event schema spec (event-schema.md), API description, query plans
 fixtures/        sample event fixtures
 scripts/         ci-local.sh, runs the CI checks locally
 ```

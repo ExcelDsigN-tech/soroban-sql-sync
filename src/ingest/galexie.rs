@@ -2,6 +2,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
@@ -33,7 +35,9 @@ impl GalexieStore {
             root: self.root.clone(),
             from,
             to,
-            last: None,
+            listing_limit: LISTING_LIMIT,
+            listings: None,
+            exhausted: None,
         })
     }
 
@@ -80,87 +84,172 @@ pub fn read_file(file: &LedgerFile, from: u32, to: u32) -> Result<Vec<(u32, Ledg
     Ok(ledgers)
 }
 
-/// Iterator over overlapping Galexie files in ledger order. Each step walks
-/// the store for the next file, so the overlapping set is never held in memory.
+/// Most file names held for one directory. Above the 64,000 files Galexie puts
+/// in a partition by default, so such a partition is listed in one read.
+const LISTING_LIMIT: usize = 1 << 16;
+
+/// Iterator over overlapping Galexie files in ledger order.
+///
+/// The first step surveys the store, reading every directory once and keeping
+/// only the first matching file of each. Directories are then merged: one is
+/// listed when its first file is due, so the order holds for any layout, even
+/// if directories overlap or their names do not match their content. Nothing
+/// relies on the order `read_dir` returns entries in, or on names sorting by
+/// ledger (Galexie's inverted hex prefixes sort newest first).
+///
+/// A directory holding `n` matching files is read `1 + ceil((n - 1) / LISTING_LIMIT)`
+/// times, however many files the rest of the store has. Memory is bounded by one
+/// entry per directory with matching files, plus up to `LISTING_LIMIT` entries for
+/// each directory being merged at that moment. In Galexie's layout partitions do
+/// not overlap, so that is one directory at a time.
+///
+/// Files added to the store after the survey may be missed.
 pub struct FilesInRange {
     root: PathBuf,
     from: u32,
     to: u32,
-    last: Option<(u32, u32, PathBuf)>,
+    listing_limit: usize,
+    /// Directories with files left, smallest next file first. `None` before the survey.
+    listings: Option<BinaryHeap<Reverse<Listing>>>,
+    /// The directory of the last file returned, when its listing ran out but
+    /// the directory has more files. Read again on the next step.
+    exhausted: Option<FileKey>,
+}
+
+/// A matching file, ordered by first ledger, then last ledger, then path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FileKey {
+    from: u32,
+    to: u32,
+    path: PathBuf,
+}
+
+/// The next files of one directory, in order and never empty. Listings compare
+/// by `files` first, so by their next file.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Listing {
+    files: VecDeque<FileKey>,
+    /// Whether the directory has files after these.
+    more: bool,
 }
 
 impl Iterator for FilesInRange {
     type Item = Result<LedgerFile>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match next_file_after(&self.root, self.from, self.to, self.last.as_ref()) {
-            Ok(Some(file)) => {
-                self.last = Some((file.from, file.to, file.path.clone()));
-                Some(Ok(file))
-            }
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
-        }
+        self.next_file().transpose()
     }
 }
 
-fn next_file_after(
-    root: &Path,
-    from: u32,
-    to: u32,
-    last: Option<&(u32, u32, PathBuf)>,
-) -> Result<Option<LedgerFile>> {
-    let mut best: Option<LedgerFile> = None;
-    consider_files(root, from, to, last, last.is_none(), &mut best)?;
-    Ok(best)
-}
+impl FilesInRange {
+    /// State changes only once the reads it depends on succeed, so after an
+    /// error the next call tries the same read again instead of skipping files.
+    fn next_file(&mut self) -> Result<Option<LedgerFile>> {
+        if self.listings.is_none() {
+            let mut listings = BinaryHeap::new();
+            self.survey(&self.root, &mut listings)?;
+            self.listings = Some(listings);
+        }
+        let refill = match &self.exhausted {
+            Some(last) => self.list_after(last)?,
+            None => None,
+        };
+        self.exhausted = None;
 
-fn consider_files(
-    root: &Path,
-    from: u32,
-    to: u32,
-    last: Option<&(u32, u32, PathBuf)>,
-    warn_invalid_names: bool,
-    best: &mut Option<LedgerFile>,
-) -> Result<()> {
-    for entry in
-        fs::read_dir(root).with_context(|| format!("read Galexie store {}", root.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            consider_files(&path, from, to, last, warn_invalid_names, best)?;
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
-            let Some((file_from, file_to)) = file_range(&path) else {
-                if warn_invalid_names {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "skipping .zst file whose name is not a SEP-54 ledger file name \
-                         (<hex>--<ledger>.xdr.zst or <hex>--<start>-<end>.xdr.zst)"
-                    );
-                }
-                continue;
-            };
-            if file_to < from || file_from > to {
-                continue;
-            }
-            let candidate = LedgerFile {
-                path,
-                from: file_from,
-                to: file_to,
-            };
-            let key = (candidate.from, candidate.to, &candidate.path);
-            if last.is_some_and(|previous| key <= (previous.0, previous.1, &previous.2)) {
+        let Some(listings) = self.listings.as_mut() else {
+            return Ok(None);
+        };
+        listings.extend(refill.map(Reverse));
+        let Some(Reverse(mut listing)) = listings.pop() else {
+            return Ok(None);
+        };
+        let Some(file) = listing.files.pop_front() else {
+            return Ok(None);
+        };
+        if !listing.files.is_empty() {
+            listings.push(Reverse(listing));
+        } else if listing.more {
+            self.exhausted = Some(file.clone());
+        }
+        Ok(Some(LedgerFile {
+            path: file.path,
+            from: file.from,
+            to: file.to,
+        }))
+    }
+
+    /// Adds the first matching file of `dir` and of every directory below it.
+    fn survey(&self, dir: &Path, listings: &mut BinaryHeap<Reverse<Listing>>) -> Result<()> {
+        let mut first: Option<FileKey> = None;
+        let mut more = false;
+        for entry in read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                self.survey(&path, listings)?;
                 continue;
             }
-            let better = best
-                .as_ref()
-                .is_none_or(|current| key < (current.from, current.to, &current.path));
-            if better {
-                *best = Some(candidate);
+            if path.extension().and_then(|ext| ext.to_str()) != Some("zst") {
+                continue;
+            }
+            if file_range(&path).is_none() {
+                tracing::warn!(
+                    path = %path.display(),
+                    "skipping .zst file whose name is not a SEP-54 ledger file name \
+                     (<hex>--<ledger>.xdr.zst or <hex>--<start>-<end>.xdr.zst)"
+                );
+            }
+            let Some(file) = self.matching(path) else {
+                continue;
+            };
+            more |= first.is_some();
+            if first.as_ref().is_none_or(|current| file < *current) {
+                first = Some(file);
             }
         }
+        listings.extend(first.map(|file| {
+            Reverse(Listing {
+                files: VecDeque::from([file]),
+                more,
+            })
+        }));
+        Ok(())
     }
-    Ok(())
+
+    /// The next `listing_limit` matching files after `last` in its directory.
+    fn list_after(&self, last: &FileKey) -> Result<Option<Listing>> {
+        let Some(dir) = last.path.parent() else {
+            return Ok(None);
+        };
+        // Largest on top, to drop it when a smaller file turns up.
+        let mut files = BinaryHeap::new();
+        let mut more = false;
+        for entry in read_dir(dir)? {
+            let Some(file) = self.matching(entry?.path()) else {
+                continue;
+            };
+            if file <= *last || file.path.is_dir() {
+                continue;
+            }
+            files.push(file);
+            if files.len() > self.listing_limit {
+                files.pop();
+                more = true;
+            }
+        }
+        let files = VecDeque::from(files.into_sorted_vec());
+        Ok((!files.is_empty()).then_some(Listing { files, more }))
+    }
+
+    fn matching(&self, path: PathBuf) -> Option<FileKey> {
+        let (from, to) = file_range(&path)?;
+        (to >= self.from && from <= self.to).then_some(FileKey { from, to, path })
+    }
+}
+
+fn read_dir(dir: &Path) -> Result<fs::ReadDir> {
+    #[cfg(test)]
+    tests::DIR_READS.with_borrow_mut(|reads| reads.push(dir.to_path_buf()));
+    fs::read_dir(dir).with_context(|| format!("read Galexie store {}", dir.display()))
 }
 
 /// The ledger range in a SEP-54 file name: `<hex>--<ledger>.xdr.zst` for one
@@ -260,6 +349,12 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{write_batch, TempStore};
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Every directory read on this test's thread, in order.
+        pub(super) static DIR_READS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
 
     #[test]
     fn parses_one_ledger_per_file_names() {
@@ -374,5 +469,233 @@ mod tests {
     fn rejects_an_inverted_range() {
         let store = TempStore::new("inverted");
         assert!(GalexieStore::new(&store.0).files_in_range(2, 1).is_err());
+    }
+
+    /// Creates empty files; the iterator only reads names.
+    fn touch(store: &TempStore, names: &[&str]) {
+        for name in names {
+            let path = store.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"").unwrap();
+        }
+    }
+
+    fn files(store: &TempStore, from: u32, to: u32) -> FilesInRange {
+        GalexieStore::new(&store.0)
+            .iter_files_in_range(from, to)
+            .unwrap()
+    }
+
+    /// The files' paths relative to the store.
+    fn names(store: &TempStore, files: FilesInRange) -> Vec<String> {
+        files
+            .map(|file| {
+                let path = file.unwrap().path;
+                let relative = path.strip_prefix(&store.0).unwrap();
+                relative.to_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    fn galexie_name(ledger: u32) -> String {
+        format!("{:08X}--{ledger}.xdr.zst", u32::MAX - ledger)
+    }
+
+    /// Galexie's prefixes sort newest first, so name order is the reverse of
+    /// ledger order both for partitions and for the files inside them.
+    #[test]
+    fn iterates_in_ledger_order_across_subdirectories() {
+        let store = TempStore::new("iter-order");
+        let partitions = ["FFFFFFFF--0-63", "FFFFFFBF--64-127", "FFFFFF7F--128-191"];
+        let expected: Vec<String> = [0, 1, 63, 64, 65, 127, 128, 190]
+            .map(|ledger| {
+                let partition = partitions[ledger as usize / 64];
+                format!("{partition}/{}", galexie_name(ledger))
+            })
+            .to_vec();
+        let mut by_name: Vec<&str> = expected.iter().map(String::as_str).collect();
+        by_name.sort_unstable();
+        assert_ne!(by_name, expected, "name order is not ledger order");
+        touch(&store, &by_name);
+
+        assert_eq!(names(&store, files(&store, 0, u32::MAX)), expected);
+        assert_eq!(names(&store, files(&store, 63, 128)), expected[2..7]);
+        assert_eq!(names(&store, files(&store, 1000, 2000)), [""; 0]);
+    }
+
+    #[test]
+    fn iterates_files_at_mixed_depths_and_in_misnamed_directories() {
+        let store = TempStore::new("iter-depths");
+        touch(
+            &store,
+            &[
+                "FFFFFFFA--5.xdr.zst",
+                "nested/deeper/FFFFFFFC--3.xdr.zst",
+                "nested/FFFFFFF9--6.xdr.zst",
+                // Ledger 4 is outside the range this directory claims.
+                "FFFFFFBF--64-127/FFFFFFFB--4.xdr.zst",
+                "FFFFFFBF--64-127/FFFFFFBF--64.xdr.zst",
+            ],
+        );
+        assert_eq!(
+            names(&store, files(&store, 0, 100)),
+            [
+                "nested/deeper/FFFFFFFC--3.xdr.zst",
+                "FFFFFFBF--64-127/FFFFFFFB--4.xdr.zst",
+                "FFFFFFFA--5.xdr.zst",
+                "nested/FFFFFFF9--6.xdr.zst",
+                "FFFFFFBF--64-127/FFFFFFBF--64.xdr.zst",
+            ]
+        );
+    }
+
+    #[test]
+    fn iterates_overlapping_files_by_start_then_end_then_path() {
+        let store = TempStore::new("iter-overlap");
+        touch(
+            &store,
+            &[
+                "b/FFFFFFF5--10-19.xdr.zst",
+                "a/FFFFFFF5--10-19.xdr.zst",
+                "b/FFFFFFF5--10-14.xdr.zst",
+                "a/FFFFFFF0--15-24.xdr.zst",
+                "b/FFFFFFFF--0-100.xdr.zst",
+                "a/FFFFFFFF--0-9.xdr.zst",
+                "a/FFFFFFE6--25-30.xdr.zst",
+            ],
+        );
+        assert_eq!(
+            names(&store, files(&store, 10, 24)),
+            [
+                "b/FFFFFFFF--0-100.xdr.zst",
+                "b/FFFFFFF5--10-14.xdr.zst",
+                "a/FFFFFFF5--10-19.xdr.zst",
+                "b/FFFFFFF5--10-19.xdr.zst",
+                "a/FFFFFFF0--15-24.xdr.zst",
+            ]
+        );
+    }
+
+    #[test]
+    fn iterator_skips_names_that_are_not_ledger_files() {
+        let store = TempStore::new("iter-invalid");
+        touch(
+            &store,
+            &[
+                ".config.json",
+                "p/README.zst",
+                "p/FFFFFFFE-1.xdr.zst",
+                "p/FFFFFFFC--3-2.xdr.zst",
+                "p/FFFFFFFD--2.xdr.zst.tmp",
+                "p/FFFFFFFD--2.xdr.zst",
+                "p/FFFFFFFB--4.xdr.zst",
+            ],
+        );
+        // A directory that is named like a ledger file is still a directory.
+        touch(&store, &["p/FFFFFFFC--3.xdr.zst/FFFFFFFA--5.xdr.zst"]);
+        assert_eq!(
+            names(&store, files(&store, 0, 10)),
+            [
+                "p/FFFFFFFD--2.xdr.zst",
+                "p/FFFFFFFB--4.xdr.zst",
+                "p/FFFFFFFC--3.xdr.zst/FFFFFFFA--5.xdr.zst",
+            ]
+        );
+    }
+
+    // Missing directories, unlike permissions, also fail when running as root.
+    #[test]
+    fn iterator_reports_a_store_it_cannot_read() {
+        let store = TempStore::new("iter-unreadable");
+        let not_a_directory = store.0.join("file");
+        fs::write(&not_a_directory, b"").unwrap();
+        for root in [store.0.join("missing"), not_a_directory] {
+            let mut files = GalexieStore::new(&root).iter_files_in_range(0, 1).unwrap();
+            // The error repeats, so a caller that goes on cannot mistake it for the end.
+            for _ in 0..2 {
+                let error = files.next().unwrap().unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("read Galexie store {}", root.display())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn iterator_reports_a_directory_lost_midway_and_resumes_after_it_returns() {
+        let store = TempStore::new("iter-lost");
+        touch(&store, &["p/FFFFFFFE--1.xdr.zst", "p/FFFFFFFD--2.xdr.zst"]);
+        let partition = store.0.join("p");
+        let moved = store.0.join("moved");
+        let mut files = files(&store, 0, 10);
+
+        assert_eq!(files.next().unwrap().unwrap().from, 1);
+        fs::rename(&partition, &moved).unwrap();
+        for _ in 0..2 {
+            let error = files.next().unwrap().unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("read Galexie store {}", partition.display())
+            );
+        }
+        fs::rename(&moved, &partition).unwrap();
+        assert_eq!(files.next().unwrap().unwrap().from, 2);
+        assert!(files.next().is_none());
+        assert!(files.next().is_none());
+    }
+
+    #[test]
+    fn reads_each_directory_a_fixed_number_of_times() {
+        let store = TempStore::new("iter-reads");
+        let partitions = ["FFFFFFFF--0-63", "FFFFFFBF--64-127", "FFFFFF7F--128-191"];
+        for ledger in 0..192 {
+            let partition = partitions[ledger as usize / 64];
+            touch(&store, &[&format!("{partition}/{}", galexie_name(ledger))]);
+        }
+        let reads_for = |from, to| {
+            DIR_READS.take();
+            let count = files(&store, from, to).map(Result::unwrap).count();
+            let reads = DIR_READS.take();
+            let of = |dir: PathBuf| reads.iter().filter(|read| **read == dir).count();
+            let per_partition = partitions.map(|partition| of(store.0.join(partition)));
+            (count, of(store.0.clone()), per_partition)
+        };
+        // One survey of the store, then one listing per partition in the range.
+        assert_eq!(reads_for(0, 191), (192, 1, [2, 2, 2]));
+        assert_eq!(reads_for(70, 80), (11, 1, [1, 2, 1]));
+        assert_eq!(reads_for(70, 70), (1, 1, [1, 1, 1]));
+    }
+
+    /// Any limit gives the same files in the same order, holds no more names
+    /// than it allows per directory, and costs `1 + ceil((n - 1) / limit)` reads.
+    #[test]
+    fn listing_limit_bounds_memory_without_changing_the_order() {
+        let store = TempStore::new("iter-limit");
+        let expected: Vec<u32> = (0..50).collect();
+        for ledger in &expected {
+            // Interleaved, so both directories are merged throughout.
+            let dir = if ledger % 2 == 0 { "even" } else { "odd" };
+            touch(&store, &[&format!("{dir}/{}", galexie_name(*ledger))]);
+        }
+        for limit in [1, 2, 7, 23, 24, 25, 100] {
+            DIR_READS.take();
+            let mut files = files(&store, 0, 100);
+            files.listing_limit = limit;
+            let mut order = Vec::new();
+            while let Some(file) = files.next() {
+                order.push(file.unwrap().from);
+                for Reverse(listing) in files.listings.as_ref().unwrap() {
+                    assert!(listing.files.len() <= limit);
+                }
+            }
+            assert_eq!(order, expected, "limit {limit}");
+            let reads = DIR_READS.take().len();
+            assert_eq!(
+                reads,
+                1 + 2 * (1 + 24_usize.div_ceil(limit)),
+                "limit {limit}"
+            );
+        }
     }
 }

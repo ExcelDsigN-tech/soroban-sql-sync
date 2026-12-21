@@ -9,7 +9,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use axum::{
     body::Body,
-    extract::{MatchedPath, Path, Query, State},
+    extract::{rejection::QueryRejection, MatchedPath, Path, Query, State},
     http::{header, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -52,17 +52,13 @@ pub trait EventStore: Send + Sync {
 
     async fn latest_ledger(&self) -> Result<Option<i64>>;
 
-    async fn events_by_contract(
+    /// Total number of matching events and one page of them, read from the
+    /// same snapshot so the two always agree.
+    async fn events_page_by_contract(
         &self,
         contract_id: &str,
         filters: &EventFilters,
-    ) -> Result<Vec<ContractEvent>>;
-
-    async fn count_events_by_contract(
-        &self,
-        contract_id: &str,
-        filters: &EventFilters,
-    ) -> Result<i64>;
+    ) -> Result<(i64, Vec<ContractEvent>)>;
 }
 
 #[async_trait]
@@ -79,21 +75,12 @@ impl EventStore for EventRepository {
         self.get_latest_ledger().await
     }
 
-    async fn events_by_contract(
+    async fn events_page_by_contract(
         &self,
         contract_id: &str,
         filters: &EventFilters,
-    ) -> Result<Vec<ContractEvent>> {
-        self.get_events_by_contract_filtered(contract_id, filters)
-            .await
-    }
-
-    async fn count_events_by_contract(
-        &self,
-        contract_id: &str,
-        filters: &EventFilters,
-    ) -> Result<i64> {
-        self.count_events_by_contract_filtered(contract_id, filters)
+    ) -> Result<(i64, Vec<ContractEvent>)> {
+        self.events_page_by_contract_filtered(contract_id, filters)
             .await
     }
 }
@@ -102,11 +89,21 @@ impl EventStore for EventRepository {
 pub struct ApiState {
     store: Arc<dyn EventStore>,
     listener: ListenerStatus,
+    /// How long one `/events` request may wait for the database in total.
+    events_query_timeout: Duration,
 }
 
 impl ApiState {
-    pub fn new(store: Arc<dyn EventStore>, listener: ListenerStatus) -> Self {
-        Self { store, listener }
+    pub fn new(
+        store: Arc<dyn EventStore>,
+        listener: ListenerStatus,
+        events_query_timeout: Duration,
+    ) -> Self {
+        Self {
+            store,
+            listener,
+            events_query_timeout,
+        }
     }
 }
 
@@ -114,14 +111,21 @@ pub fn create_router(
     pool: PgPool,
     listener: ListenerStatus,
     cors_origins: &[HeaderValue],
+    events_query_timeout: Duration,
 ) -> Router {
-    create_router_with_store(Arc::new(EventRepository::new(pool)), listener, cors_origins)
+    create_router_with_store(
+        Arc::new(EventRepository::new(pool)),
+        listener,
+        cors_origins,
+        events_query_timeout,
+    )
 }
 
 pub fn create_router_with_store(
     store: Arc<dyn EventStore>,
     listener: ListenerStatus,
     cors_origins: &[HeaderValue],
+    events_query_timeout: Duration,
 ) -> Router {
     let router = Router::new()
         .route("/health", get(health))
@@ -135,7 +139,7 @@ pub fn create_router_with_store(
         // carries the header like any other response.
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(middleware::from_fn(correlation_id_middleware))
-        .with_state(ApiState::new(store, listener));
+        .with_state(ApiState::new(store, listener, events_query_timeout));
 
     // Outermost, so error responses are readable by the browser client too.
     if cors_origins.is_empty() {
@@ -268,8 +272,16 @@ fn ingestion_state(
 async fn events_by_contract(
     State(state): State<ApiState>,
     Path(contract_id): Path<String>,
-    Query(query): Query<EventQuery>,
+    query: Result<Query<EventQuery>, QueryRejection>,
 ) -> Result<Json<EventListResponse>, ApiError> {
+    // Map a malformed query string (such as `page=abc`) to the JSON error shape
+    // instead of axum's plain-text rejection.
+    let Query(query) = query.map_err(|rejection| {
+        ApiError::BadRequest(format!(
+            "invalid query parameter: {}",
+            rejection.body_text()
+        ))
+    })?;
     let contract_id = contract_id.trim();
     if contract_id.is_empty() {
         return Err(ApiError::BadRequest(
@@ -278,16 +290,14 @@ async fn events_by_contract(
     }
 
     let (filters, page, page_size) = query.into_filters()?;
-    let total = state
-        .store
-        .count_events_by_contract(contract_id, &filters)
-        .await
-        .map_err(ApiError::Internal)?;
-    let events = state
-        .store
-        .events_by_contract(contract_id, &filters)
-        .await
-        .map_err(ApiError::Internal)?;
+    // One deadline for the combined snapshot, so the setting is the longest a
+    // client waits.
+    let (total, events) = tokio::time::timeout(
+        state.events_query_timeout,
+        state.store.events_page_by_contract(contract_id, &filters),
+    )
+    .await
+    .map_err(|_| ApiError::Timeout(state.events_query_timeout))??;
 
     Ok(Json(EventListResponse {
         contract_id: contract_id.to_string(),
@@ -431,12 +441,25 @@ mod tests {
         body::{self, Body},
         http::Request,
     };
-    use chrono::{TimeZone, Utc};
     use serde_json::Value;
+    use std::sync::atomic::AtomicUsize;
+    use time::macros::datetime;
     use tower::ServiceExt;
 
     /// `FakeStore` panics when asked for this contract's events.
     const PANICKING_CONTRACT: &str = "contract-panics";
+
+    /// `FakeStore` never answers the count query for this contract.
+    const HANGING_COUNT_CONTRACT: &str = "contract-count-hangs";
+
+    /// `FakeStore` answers the count for this contract, but never the page.
+    const HANGING_PAGE_CONTRACT: &str = "contract-page-hangs";
+
+    /// `FakeStore` takes `SLOW_QUERY * 2` for the combined read on this contract.
+    const SLOW_CONTRACT: &str = "contract-slow";
+    const SLOW_QUERY: Duration = Duration::from_secs(2);
+
+    const EVENTS_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// How `FakeStore` answers the health check.
     #[derive(Clone, Copy)]
@@ -452,6 +475,7 @@ mod tests {
         checkpoint_age: Option<Duration>,
         latest_ledger: Option<i64>,
         events: Arc<Vec<ContractEvent>>,
+        page_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -472,26 +496,26 @@ mod tests {
             Ok(self.latest_ledger)
         }
 
-        async fn events_by_contract(
+        async fn events_page_by_contract(
             &self,
             contract_id: &str,
             filters: &EventFilters,
-        ) -> Result<Vec<ContractEvent>> {
-            Ok(self
-                .filtered_events(contract_id, filters)
+        ) -> Result<(i64, Vec<ContractEvent>)> {
+            assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
+            match contract_id {
+                HANGING_COUNT_CONTRACT | HANGING_PAGE_CONTRACT => std::future::pending().await,
+                SLOW_CONTRACT => tokio::time::sleep(SLOW_QUERY * 2).await,
+                _ => {}
+            }
+            self.page_calls.fetch_add(1, Ordering::SeqCst);
+            let matching = self.filtered_events(contract_id, filters);
+            let total = matching.len() as i64;
+            let page = matching
                 .into_iter()
                 .skip(filters.offset as usize)
                 .take(filters.limit as usize)
-                .collect())
-        }
-
-        async fn count_events_by_contract(
-            &self,
-            contract_id: &str,
-            filters: &EventFilters,
-        ) -> Result<i64> {
-            assert_ne!(contract_id, PANICKING_CONTRACT, "secret panic detail");
-            Ok(self.filtered_events(contract_id, filters).len() as i64)
+                .collect();
+            Ok((total, page))
         }
     }
 
@@ -535,15 +559,25 @@ mod tests {
     }
 
     fn test_router_with_cors(events: Vec<ContractEvent>, cors_origins: &[HeaderValue]) -> Router {
+        test_router_with(events, cors_origins, EVENTS_QUERY_TIMEOUT)
+    }
+
+    fn test_router_with(
+        events: Vec<ContractEvent>,
+        cors_origins: &[HeaderValue],
+        events_query_timeout: Duration,
+    ) -> Router {
         create_router_with_store(
             Arc::new(FakeStore {
                 database: Database::Up,
                 checkpoint_age: None,
                 latest_ledger: Some(1_001),
                 events: Arc::new(events),
+                page_calls: Arc::default(),
             }),
             ListenerStatus::default(),
             cors_origins,
+            events_query_timeout,
         )
     }
 
@@ -557,8 +591,8 @@ mod tests {
             event_type: Some(event_type.to_string()),
             topics: Some("[\"transfer\"]".to_string()),
             data: Some(serde_json::json!({ "amount": id })),
-            ledger_closed_at: Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()),
-            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            ledger_closed_at: Some(datetime!(2026-01-01 00:00 UTC)),
+            created_at: datetime!(2026-01-01 00:00 UTC),
         }
     }
 
@@ -661,8 +695,9 @@ mod tests {
             checkpoint_age,
             latest_ledger: Some(1_001),
             events: Arc::default(),
+            page_calls: Arc::default(),
         };
-        let router = create_router_with_store(Arc::new(store), listener, &[]);
+        let router = create_router_with_store(Arc::new(store), listener, &[], EVENTS_QUERY_TIMEOUT);
         (router, running)
     }
 
@@ -731,6 +766,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_route_reads_total_and_page_with_one_store_call() {
+        let events = (1..=7)
+            .map(|seq| event(seq, "contract-a", seq, "transfer"))
+            .collect::<Vec<_>>();
+        let page_calls = Arc::new(AtomicUsize::new(0));
+        let store = FakeStore {
+            database: Database::Up,
+            checkpoint_age: None,
+            latest_ledger: Some(1_001),
+            events: Arc::new(events),
+            page_calls: page_calls.clone(),
+        };
+        let router = create_router_with_store(
+            Arc::new(store),
+            ListenerStatus::default(),
+            &[],
+            EVENTS_QUERY_TIMEOUT,
+        );
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/events/contract-a?page=2&page_size=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["total"], 7);
+        assert_eq!(body["events"].as_array().unwrap().len(), 2);
+        // One combined call supplies both the total and the page.
+        assert_eq!(page_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn events_route_returns_event_id_and_ledger_close_time() {
+        let response = test_router(vec![event(7, "contract-a", 123, "transfer")])
+            .oneshot(
+                Request::builder()
+                    .uri("/events/contract-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let event = &body["events"][0];
+        assert_eq!(event["event_id"], "evt-7");
+        assert_eq!(event["ledger_closed_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(event["created_at"], "2026-01-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn unknown_routes_return_json_404_with_the_error_shape() {
+        let response = test_router(vec![])
+            .oneshot(
+                Request::builder()
+                    .uri("/not-a-route")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().contains_key("x-correlation-id"));
+        assert_eq!(
+            json_body(response).await,
+            serde_json::json!({
+                "error": "route not found",
+                "code": "not_found",
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn events_route_filters_and_paginates_large_datasets() {
         let mut events = (1..=1_001)
             .map(|seq| event(seq, "contract-a", seq, "transfer"))
@@ -756,6 +872,7 @@ mod tests {
         assert_eq!(body["page"], 3);
         assert_eq!(body["page_size"], 500);
         assert_eq!(body["events"].as_array().unwrap().len(), 1);
+        assert_eq!(body["events"][0]["created_at"], "2026-01-01T00:00:00Z");
     }
 
     #[tokio::test]
@@ -779,6 +896,61 @@ mod tests {
         assert_eq!(body["error"], "An internal server error occurred");
 
         let response = get("/events/contract-a".to_string()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Requests `/events/{contract_id}` and measures it on the paused clock.
+    async fn timed_get_events(
+        contract_id: &str,
+        events_query_timeout: Duration,
+    ) -> (Response, Duration) {
+        let request = Request::builder()
+            .uri(format!("/events/{contract_id}"))
+            .body(Body::empty())
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let response = test_router_with(vec![], &[], events_query_timeout)
+            .oneshot(request)
+            .await
+            .unwrap();
+        (response, started.elapsed())
+    }
+
+    async fn assert_timed_out(response: Response) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key("x-correlation-id"));
+        assert_eq!(
+            json_body(response).await,
+            serde_json::json!({
+                "error": "The query took too long; narrow the filters or try again later",
+                "code": "timeout",
+            })
+        );
+    }
+
+    // Paused time skips the timeout instead of waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn events_route_returns_503_timeout_when_the_store_never_answers() {
+        let timeout = Duration::from_millis(750);
+        for contract_id in [HANGING_COUNT_CONTRACT, HANGING_PAGE_CONTRACT] {
+            let (response, elapsed) = timed_get_events(contract_id, timeout).await;
+            assert!(elapsed >= timeout, "{contract_id}: {elapsed:?}");
+            // tokio timers have millisecond granularity
+            assert!(
+                elapsed <= timeout + Duration::from_millis(2),
+                "{contract_id}: {elapsed:?}"
+            );
+            assert_timed_out(response).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_events_timeout_covers_the_combined_query() {
+        // The combined count and page read takes SLOW_QUERY * 2.
+        let (response, _) = timed_get_events(SLOW_CONTRACT, SLOW_QUERY * 3 / 2).await;
+        assert_timed_out(response).await;
+
+        let (response, _) = timed_get_events(SLOW_CONTRACT, SLOW_QUERY * 3).await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 
@@ -922,12 +1094,23 @@ mod tests {
         );
     }
 
-    // axum rejects an unparsable number before the handler runs, so this 400 is
-    // axum's plain-text body, not the documented JSON error shape.
     #[tokio::test]
-    async fn events_route_rejects_a_non_numeric_page() {
-        let response = get_events_status(test_router(vec![]), "page=abc").await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    async fn events_route_returns_json_errors_for_non_numeric_parameters() {
+        for param in ["page", "page_size", "from_ledger", "to_ledger"] {
+            let response = get_events_status(test_router(vec![]), &format!("{param}=abc")).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{param}");
+            assert!(
+                response.headers().contains_key("x-correlation-id"),
+                "{param}: missing x-correlation-id"
+            );
+            let body = json_body(response).await;
+            assert_eq!(body["code"], "bad_request", "{param}");
+            let message = body["error"].as_str().unwrap();
+            assert!(
+                message.starts_with("invalid query parameter:") && message.contains(param),
+                "{param}: {message}"
+            );
+        }
     }
 
     #[tokio::test]

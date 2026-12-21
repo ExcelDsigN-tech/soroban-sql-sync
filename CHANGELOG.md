@@ -15,17 +15,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI builds the sample contract with `stellar contract build`, and runs check, clippy and test across the whole workspace (#68).
 - Dashboard events table: pick a contract (suggestions from `VITE_CONTRACT_IDS`), page through its events and choose the page size, with loading, empty and error states (#109).
 - Backfill extracts protocol 23 transaction-level events (fee and refund events staged `BeforeAllTxs`, `AfterTx` and `AfterAllTxs`) with stellar-rpc's stage cursors, so their ids match `getEvents` (#143).
+- Query plans for `GET /events` before and after the composite index, with the decision to keep `idx_contract_events_contract_id` (#209).
+- `redecode` command that decodes stored `decode_error` rows again with the current decoder (#213).
+- `GET /events` answers `503` with `code: "timeout"` when the database does not answer within `EVENTS_QUERY_TIMEOUT_MS` (#210).
 - Tests for backfill extraction from `TransactionMeta` V3 (#142), and a committed testnet ledger fixture whose extracted events must equal the RPC `getEvents` response (#141).
+- Base64 XDR fixtures of the sample contract's events. Contract tests check them against what the contract emits, and a decoder test checks them against the documented output (#214).
+- `I256` and `U256` values decode to exact decimal strings instead of landing as `decode_error` (#215).
+- `Error`, `ContractInstance`, `LedgerKeyContractInstance`, `LedgerKeyNonce` and `ExecutableTag` values decode to objects with a `type` tag instead of landing as `decode_error`. The shapes are in `docs/event-schema.md` (#216).
 
 ### Changed
 
 - The release profile is tuned for a server (`opt-level = 3`, unwinding panics), and a panic in a request handler returns a 500 instead of stopping the process (#35).
 - The sample event emitter is its own workspace crate, `contracts/event-emitter`, and the indexer no longer depends on `soroban-sdk` (#67, #69).
 - Update serde, chrono and the GitHub Actions dependency group (#82, #84, #85).
+- Timestamps use `time` instead of the unmaintained `chrono`, and the `RUSTSEC-2026-0543` exception is gone from `deny.toml`. Column types and the API's RFC 3339 output are unchanged. `serde-aux` is patched to `vendor/serde-aux`, the published crate without its default `chrono` feature (#212).
 - Backfill streams the range one Galexie file at a time, logs progress per file, and on failure names the `--from` ledger to resume at, so memory use no longer grows with the range (#144).
+- Backfill surveys the Galexie store once and then lists only the directory it is reading, instead of walking the whole store for every file (#217).
 
 ### Fixed
 
+- **Breaking output change:** 64-bit integer `ScVal`s (`U64`, `I64`, `Timepoint`, `Duration`) are stored in `data` as decimal strings instead of JSON numbers, so values above 2^53 are not rounded by JSON parsers (#204).
+- `GET /events/{contract_id}` reads `total` and the page in one read-only `REPEATABLE READ` transaction, so they always agree (#189).
+- README no longer says events are stored in `transaction_meta` (#199).
 - `GET /health` checks the database and the listener instead of returning fixed values, and answers 503 when the database is unavailable (#23).
 - The listener pages `getEvents` with the RPC cursor, so a ledger with more events than one page is read completely, including across restarts (#65).
 - The first `startLedger` is clamped to the RPC's ledger range. An empty poll no longer fails the next one, and a checkpoint older than the retention window resumes from the oldest ledger with a warning (#66).

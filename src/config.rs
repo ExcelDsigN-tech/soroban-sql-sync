@@ -3,16 +3,14 @@ use axum::http::HeaderValue;
 use std::net::SocketAddr;
 use std::{env, ffi::OsString, fmt, path::PathBuf, time::Duration};
 
-/// Ceiling we accept for the per-query deadline. A value above this
-/// would make the timeout meaningless (the client's own TCP read
-/// timeout would fire first) and lets a pathological filter hold
-/// a database connection for most of an hour — exactly what #130
-/// closes.
+/// Ceiling we accept for the `/events` deadline. A value above this
+/// would make the timeout meaningless, because the client's own TCP
+/// read timeout would fire first.
 const EVENTS_QUERY_TIMEOUT_MAX_MS: u64 = 10 * 60 * 1_000;
 
-/// Default per-query deadline for `/events`. Conservative: longer
-/// than any healthy query we have observed, short enough that a
-/// stuck one releases its connection before the pool drains.
+/// Default deadline for the `/events` queries. Conservative: longer
+/// than any healthy request we have observed, short enough that a
+/// client is not left waiting on a stuck one.
 const EVENTS_QUERY_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 
 #[derive(Clone)]
@@ -24,22 +22,24 @@ pub struct Config {
     pub galexie_dir: Option<PathBuf>,
     /// Browser origins allowed to read the API. Empty means no CORS headers.
     pub cors_allowed_origins: Vec<HeaderValue>,
-    /// Per-query deadline for the `/events` endpoint (#130). The
-    /// handler cancels the query once this elapses and returns
-    /// 504 with a Problem+JSON body so the client knows it was
-    /// deadline-cut rather than crashed.
+    /// Deadline for the `/events` endpoint (#130), covering its count and
+    /// page queries together. Once it elapses the handler stops waiting and
+    /// returns 503 with `code: "timeout"`, so the client knows the request
+    /// was deadline-cut rather than crashed. PostgreSQL is not told to cancel
+    /// the statement: its pooled connection is reusable once that ends.
     pub events_query_timeout: Duration,
     pub poll_interval_ms: u64,
     pub rpc_batch_limit: usize,
     pub database_max_connections: u32,
 }
 
-// Hand-written so `{:?}` never prints the database URL (it holds the password).
+// Hand-written so `{:?}` never prints the database URL (it holds the password)
+// or the RPC URL (providers often put an API key in its path or query string).
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("database_url", &"<redacted>")
-            .field("soroban_rpc_url", &self.soroban_rpc_url)
+            .field("soroban_rpc_url", &"<redacted>")
             .field("contract_ids", &self.contract_ids)
             .field("api_addr", &self.api_addr)
             .field("galexie_dir", &self.galexie_dir)
@@ -50,6 +50,91 @@ impl fmt::Debug for Config {
             .field("database_max_connections", &self.database_max_connections)
             .finish()
     }
+}
+
+/// Returns only the host (and port) of a URL, dropping the scheme, any
+/// credentials, the path and the query string, so it is safe to log.
+pub fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or_default()
+}
+
+/// The settings `backfill` needs. It does not use the RPC endpoint, the API
+/// address or the CORS origins, so it neither requires nor parses them.
+#[derive(Clone)]
+pub struct BackfillConfig {
+    pub database_url: String,
+    pub contract_ids: Vec<String>,
+    pub galexie_dir: PathBuf,
+    pub database_max_connections: u32,
+}
+
+// Hand-written so `{:?}` never prints the database URL.
+impl fmt::Debug for BackfillConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackfillConfig")
+            .field("database_url", &"<redacted>")
+            .field("contract_ids", &self.contract_ids)
+            .field("galexie_dir", &self.galexie_dir)
+            .field("database_max_connections", &self.database_max_connections)
+            .finish()
+    }
+}
+
+impl BackfillConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|key| env::var_os(key))
+    }
+
+    /// Reads `GALEXIE_DIR`, `DATABASE_URL` and `CONTRACT_IDS` (plus the optional
+    /// pool size) from any source of variables.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        let var = |name: &str| lookup(name).and_then(|value| value.into_string().ok());
+
+        let galexie_dir = lookup("GALEXIE_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("GALEXIE_DIR environment variable not set"))?;
+        let database_url = var("DATABASE_URL")
+            .ok_or_else(|| anyhow::anyhow!("DATABASE_URL environment variable not set"))?;
+        let contract_ids = parse_contract_ids(var("CONTRACT_IDS"))?;
+        let database_max_connections = parse_u32_var(
+            "DATABASE_MAX_CONNECTIONS",
+            var("DATABASE_MAX_CONNECTIONS").as_deref(),
+            10,
+            2,
+            u32::MAX,
+        )?;
+
+        Ok(BackfillConfig {
+            database_url,
+            contract_ids,
+            galexie_dir,
+            database_max_connections,
+        })
+    }
+}
+
+/// Parses and validates `CONTRACT_IDS`; shared by the service and backfill.
+fn parse_contract_ids(raw: Option<String>) -> Result<Vec<String>> {
+    let contract_ids_str =
+        raw.ok_or_else(|| anyhow::anyhow!("CONTRACT_IDS environment variable not set"))?;
+
+    let contract_ids: Vec<String> = contract_ids_str
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if contract_ids.is_empty() {
+        bail!("CONTRACT_IDS must contain at least one contract ID");
+    }
+    for contract_id in &contract_ids {
+        if !is_contract_strkey(contract_id) {
+            bail!("CONTRACT_IDS contains an invalid contract ID: {contract_id}");
+        }
+    }
+    Ok(contract_ids)
 }
 
 fn parse_events_query_timeout(raw: &str) -> Result<Duration> {
@@ -86,23 +171,7 @@ impl Config {
         let soroban_rpc_url = var("SOROBAN_RPC_URL")
             .ok_or_else(|| anyhow::anyhow!("SOROBAN_RPC_URL environment variable not set"))?;
 
-        let contract_ids_str = var("CONTRACT_IDS")
-            .ok_or_else(|| anyhow::anyhow!("CONTRACT_IDS environment variable not set"))?;
-
-        let contract_ids: Vec<String> = contract_ids_str
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        if contract_ids.is_empty() {
-            bail!("CONTRACT_IDS must contain at least one contract ID");
-        }
-        for contract_id in &contract_ids {
-            if !is_contract_strkey(contract_id) {
-                bail!("CONTRACT_IDS contains an invalid contract ID: {contract_id}");
-            }
-        }
+        let contract_ids = parse_contract_ids(var("CONTRACT_IDS"))?;
 
         let api_addr = var("API_ADDR")
             .unwrap_or_else(|| "127.0.0.1:3000".to_string())
@@ -421,7 +490,7 @@ mod tests {
     fn debug_output_redacts_database_url() {
         let cfg = Config {
             database_url: "postgres://user:s3cret@localhost/db".to_string(),
-            soroban_rpc_url: "https://example.org".to_string(),
+            soroban_rpc_url: "https://rpc.example.org/v1/k3y-s3cret?token=t0ken".to_string(),
             contract_ids: vec!["CA123".to_string()],
             api_addr: "127.0.0.1:3000".parse().unwrap(),
             galexie_dir: None,
@@ -433,7 +502,67 @@ mod tests {
         };
         let out = format!("{cfg:?}");
         assert!(!out.contains("s3cret"));
+        assert!(!out.contains("k3y"));
+        assert!(!out.contains("t0ken"));
         assert!(out.contains("<redacted>"));
+    }
+
+    #[test]
+    fn url_host_drops_scheme_credentials_path_and_query() {
+        assert_eq!(
+            url_host("https://rpc.example.org/v1/k3y?token=t0ken"),
+            "rpc.example.org"
+        );
+        assert_eq!(
+            url_host("https://user:pw@rpc.example.org:8000/x"),
+            "rpc.example.org:8000"
+        );
+        assert_eq!(url_host("rpc.example.org?key=1"), "rpc.example.org");
+    }
+
+    #[test]
+    fn backfill_config_does_not_need_rpc_url_api_addr_or_cors() {
+        let pairs = [
+            ("DATABASE_URL", "postgres://localhost/test"),
+            (
+                "CONTRACT_IDS",
+                "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+            ),
+            ("GALEXIE_DIR", "/data/galexie"),
+            ("API_ADDR", "not an address"),
+            ("CORS_ALLOWED_ORIGINS", "*"),
+        ];
+        let cfg = BackfillConfig::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(cfg.galexie_dir, PathBuf::from("/data/galexie"));
+        assert_eq!(cfg.contract_ids.len(), 1);
+        assert_eq!(cfg.database_max_connections, 10);
+        assert!(!format!("{cfg:?}").contains("postgres://"));
+    }
+
+    #[test]
+    fn backfill_config_reports_each_missing_variable_by_name() {
+        let full = [
+            ("DATABASE_URL", "postgres://localhost/test"),
+            (
+                "CONTRACT_IDS",
+                "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+            ),
+            ("GALEXIE_DIR", "/data/galexie"),
+        ];
+        for name in ["GALEXIE_DIR", "DATABASE_URL", "CONTRACT_IDS"] {
+            let pairs: Vec<_> = full.iter().copied().filter(|(k, _)| *k != name).collect();
+            let err = BackfillConfig::from_lookup(lookup(&pairs))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, format!("{name} environment variable not set"));
+        }
+    }
+
+    #[test]
+    fn service_config_still_requires_soroban_rpc_url() {
+        let pairs = without("SOROBAN_RPC_URL");
+        let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
+        assert_eq!(err, "SOROBAN_RPC_URL environment variable not set");
     }
 
     #[test]

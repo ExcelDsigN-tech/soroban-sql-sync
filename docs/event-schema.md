@@ -11,13 +11,55 @@ normalized into the same `DecodedEvent.event_type` values.
 - Asset identifiers use canonical Stellar asset codes when available.
 - Account identifiers are contract addresses serialized by the Soroban runtime.
 - Amounts are signed 128-bit integer token units.
+- Integer `ScVal`s of 64 bits or more (`U64`, `I64`, `Timepoint`, `Duration`,
+  `U128`, `I128`) are encoded as exact decimal strings, because JSON numbers
+  lose precision above 2^53 in common parsers. 32-bit integers stay JSON
+  numbers.
 - `ScAddress` values are rendered as their strkey form: accounts (`G...`),
   contracts (`C...`), muxed accounts (`M...`), claimable balances (`B...`),
   and liquidity pools (`L...`).
 - Slippage and prices are represented in basis points or integer token units;
   contracts must not emit floating point values.
 
+## Value Encoding
+
+`scval_to_json` in `src/ingest/decoder.rs` maps every `ScVal` type to JSON:
+
+- `U128`, `I128`, `U256` and `I256` are exact decimal strings, for example
+  `"-57896044618658097711785492504343953926634992332820282019728792003956564819968"`
+  for the smallest `I256`.
+- `Bytes` is a lowercase hex string.
+- The types below are objects with a `type` tag. Names are spelled as in
+  Stellar's XDR-JSON.
+
+| `ScVal` | JSON |
+|---|---|
+| `Error`, raised by a contract | `{"type": "error", "error_type": "contract", "code": 7}` |
+| `Error`, raised by the host | `{"type": "error", "error_type": "budget", "code": "exceeded_limit"}` |
+| `ContractInstance` | `{"type": "contract_instance", "executable": {...}, "storage": {...}}` |
+| `LedgerKeyContractInstance` | `{"type": "ledger_key_contract_instance"}` |
+| `LedgerKeyNonce` | `{"type": "ledger_key_nonce", "nonce": ...}`, with the nonce encoded like an `I64` |
+| `ExecutableTag` | `{"type": "executable_tag", "tag": "<string>"}` |
+
+- `error_type` is `contract`, `wasm_vm`, `context`, `storage`, `object`,
+  `crypto`, `events`, `budget`, `value` or `auth`.
+- `code` is the contract's own error number for `contract`, and otherwise
+  `arith_domain`, `index_bounds`, `invalid_input`, `missing_value`,
+  `existing_value`, `exceeded_limit`, `invalid_action`, `internal_error`,
+  `unexpected_type` or `unexpected_size`.
+- `executable` is `{"type": "wasm", "hash": "<hex>"}`, `{"type": "stellar_asset"}`
+  or `{"type": "external_ref", "owner": "<strkey>", "tag": "<string>"}`.
+- `storage` is encoded like any other map, or `null` if the contract has no
+  instance storage.
+
 ## Events
+
+The decoder's `data` holds the decoded `topics` and the payload as `value`. When
+an event is stored, `topics` goes to the `topics` column and `value` to the
+`data` column, so `data` in the database and the REST API is the payload alone.
+
+The decoder outputs below are those of the [XDR fixtures](#xdr-fixtures), and a
+test compares them.
 
 ### `transfer`
 
@@ -44,8 +86,15 @@ Decoder output:
 {
   "event_type": "transfer",
   "data": {
-    "asset": "USDC",
-    "amount": "10000000"
+    "topics": [
+      "transfer",
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+    ],
+    "value": {
+      "asset": "USDC",
+      "amount": "10000000"
+    }
   }
 }
 ```
@@ -74,8 +123,14 @@ Decoder output:
 {
   "event_type": "mint",
   "data": {
-    "asset": "USDC",
-    "amount": "50000000"
+    "topics": [
+      "mint",
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+    ],
+    "value": {
+      "asset": "USDC",
+      "amount": "50000000"
+    }
   }
 }
 ```
@@ -107,9 +162,17 @@ Decoder output:
 {
   "event_type": "swap",
   "data": {
-    "amount_in": "10000000",
-    "amount_out": "9960000",
-    "max_slippage_bps": 50
+    "topics": [
+      "swap",
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+      "USDC",
+      "XLM"
+    ],
+    "value": {
+      "amount_in": "10000000",
+      "amount_out": "9960000",
+      "max_slippage_bps": 50
+    }
   }
 }
 ```
@@ -140,9 +203,16 @@ Decoder output:
 {
   "event_type": "approve",
   "data": {
-    "asset": "USDC",
-    "amount": "25000000",
-    "expires_at_ledger": 1234567
+    "topics": [
+      "approve",
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+    ],
+    "value": {
+      "asset": "USDC",
+      "amount": "25000000",
+      "expires_at_ledger": 1234567
+    }
   }
 }
 ```
@@ -151,11 +221,31 @@ Decoder output:
 
 The sample emitter in `contracts/event-emitter/` emits each canonical event
 family with the topic and payload layout above. It is its own crate in the
-Cargo workspace, so the indexer binary does not compile it. Fixture metadata
-lives in `fixtures/event-schema/sample-events.json` and points to Soroban test
-snapshots under `contracts/event-emitter/test_snapshots/tests/`. Decoder tests
-against base64 XDR payloads of these events are planned, so schema changes break
-a test in the indexing layer.
+Cargo workspace, so the indexer binary does not compile it.
+
+### XDR fixtures
+
+`fixtures/event-schema/<event>.b64` is the `ContractEvent` the contract emits in
+its own test, as base64 XDR. `fixtures/event-schema/sample-events.json` lists
+each fixture with its expected decoder output. Two sets of tests keep the
+contract, the fixtures, the decoder and this document in step:
+
+- The contract tests fail if an emitted event differs from its fixture.
+- The decoder test runs each fixture through `XdrDecoder::decode` and fails if
+  the result differs from `sample-events.json` or from the "Decoder output"
+  blocks above.
+
+After changing an event in the contract, regenerate the fixtures from the
+repository root and commit the result:
+
+```bash
+UPDATE_FIXTURES=1 cargo test -p event-emitter
+```
+
+Then update `sample-events.json` and the blocks above until
+`cargo test -p soroban-sql-sync sample_contract` passes. Do not edit the `.b64`
+files by hand. The output is deterministic, so regenerating without a contract
+change leaves them untouched.
 
 ### Build and test
 
@@ -164,7 +254,7 @@ and the `wasm32v1-none` target (`rustup target add wasm32v1-none`). From the
 repository root:
 
 ```bash
-cargo test -p event-emitter                     # the four snapshot tests
+cargo test -p event-emitter                     # the four snapshot and fixture tests
 stellar contract build --package event-emitter  # writes target/wasm32v1-none/release/event_emitter.wasm
 ```
 

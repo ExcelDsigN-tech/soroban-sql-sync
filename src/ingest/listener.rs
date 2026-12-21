@@ -478,7 +478,7 @@ impl EventListener {
     /// between polls and the retry backoff.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) -> Result<()> {
         info!(
-            rpc_url = %self.config.soroban_rpc_url,
+            rpc_host = %crate::config::url_host(&self.config.soroban_rpc_url),
             contracts = ?self.config.contract_ids,
             "EventListener starting for contracts"
         );
@@ -1033,6 +1033,29 @@ mod tests {
 
     // Database tests are ignored by default. CI runs them against PostgreSQL;
     // locally, set DATABASE_URL and run `cargo test -- --include-ignored`.
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn a_failing_poll_leaves_the_checkpoint_unchanged(pool: PgPool) {
+        let repo = EventRepository::new(pool.clone());
+        let old_checkpoint = checkpoint(1_500, None);
+        repo.store_batch(&[], Some(&old_checkpoint)).await.unwrap();
+
+        let mut events = ledger_events(1_500, 1);
+        events[0].ledger_closed_at = "not-a-time".to_string();
+        let rpc = MockRpc::new(WINDOW.oldest, WINDOW.latest, events);
+        let listener = EventListener::new(sample_config()).with_pool(pool.clone());
+        let mut state = ListenerState::default();
+
+        assert!(listener.poll_once(&rpc, &mut state).await.is_err());
+        assert_eq!(state.checkpoint(), Some(&old_checkpoint));
+        assert_eq!(repo.load_checkpoint().await.unwrap(), Some(old_checkpoint));
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contract_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0);
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "needs PostgreSQL: set DATABASE_URL"]
     async fn checkpoint_and_cursor_survive_restart_and_write_no_ledger_rows(pool: PgPool) {
