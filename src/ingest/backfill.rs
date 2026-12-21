@@ -8,7 +8,10 @@ use crate::{
     types::RawEvent,
 };
 use anyhow::{anyhow, Context, Result};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::PathBuf,
+};
 use stellar_xdr::{
     ContractEvent, ContractEventBody, LedgerCloseMeta, Limits, TransactionEventStage,
     TransactionMeta, WriteXdr,
@@ -313,12 +316,21 @@ pub async fn run(args: &[String]) -> Result<()> {
         from,
         to,
         files = summary.files,
+        failed_files = summary.failed_files,
         ledgers = summary.ledgers,
         events = summary.events,
         stored = summary.stored,
         decode_errors = summary.decode_errors,
+        files_with_decode_errors = summary.file_decode_errors.len(),
         "backfill finished"
     );
+    for entry in &summary.file_decode_errors {
+        tracing::warn!(
+            path = %entry.path.display(),
+            decode_errors = entry.decode_errors,
+            "backfill file had decode_error rows; run `redecode` after upgrading the decoder"
+        );
+    }
     Ok(())
 }
 
@@ -350,7 +362,10 @@ impl EventSink for RepositorySink {
             .iter()
             .map(|raw| {
                 let decoded = self.decoder.decode_non_fatal(raw);
-                if decoded.event_type == "decode_error" {
+                // Undecodable events are stored with `event_type = "decode_error"`
+                // and no `topics` key, unlike a contract event literally named
+                // `decode_error`.
+                if decoded.event_type == "decode_error" && decoded.data.get("topics").is_none() {
                     decode_errors += 1;
                 }
                 (raw.clone(), decoded)
@@ -364,23 +379,36 @@ impl EventSink for RepositorySink {
     }
 }
 
+/// Per-file decode error summary for a backfilled file with one or more
+/// `decode_error` rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileDecodeErrors {
+    path: PathBuf,
+    decode_errors: u64,
+}
+
 /// Totals for one backfill run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Summary {
     files: usize,
+    /// Files skipped because they could not be read, decompressed, or decoded.
+    failed_files: usize,
     ledgers: u64,
     events: usize,
     stored: u64,
     /// Events stored as `decode_error` rows that will need a later redecode
     /// run.
     decode_errors: u64,
+    /// Per-file breakdown of files that produced `decode_error` rows.
+    file_decode_errors: Vec<FileDecodeErrors>,
 }
 
 /// Streams `from..=to` out of the store into `sink`, one file at a time.
 ///
 /// Files are visited in ledger order. A ledger already seen in an earlier
-/// (overlapping) file is skipped, and missing ledgers are reported as ranges,
-/// so the only per-run state is a counter and memory stays flat.
+/// (overlapping) file is skipped, corrupted or unreadable files are logged and
+/// skipped so remaining files still process, and missing ledgers are reported
+/// as ranges, so memory stays flat across large ranges.
 ///
 /// Because [`GalexieStore::iter_files_in_range`] surveys the directory tree once
 /// at the start of an iteration, files appended to the tail of the range while
@@ -397,6 +425,9 @@ async fn backfill_range<S: EventSink>(
     sink: &mut S,
 ) -> Result<Summary> {
     let mut summary = Summary::default();
+    // Tracks corrupted/unreadable files already skipped so a follow-up resurvey
+    // pass does not re-read or double-count them.
+    let mut skipped_files = HashSet::new();
     // The next ledger to store. u64 so `to + 1` cannot overflow at u32::MAX.
     let mut next_expected = u64::from(from);
     // Every ledger before this one has been stored (or is missing from the store).
@@ -421,6 +452,9 @@ async fn backfill_range<S: EventSink>(
 
         for file in files {
             let file = file?;
+            if skipped_files.contains(&file.path) {
+                continue;
+            }
             let resume = |resume_from: u64| {
                 format!(
                     "backfill stopped at {}; ledgers before {resume_from} are stored, \
@@ -428,7 +462,22 @@ async fn backfill_range<S: EventSink>(
                     file.path.display()
                 )
             };
-            let ledgers = read_file(&file, pass_from, to).with_context(|| resume(resume_from))?;
+            let ledgers = match read_file(&file, pass_from, to) {
+                Ok(ledgers) => ledgers,
+                Err(err) => {
+                    skipped_files.insert(file.path.clone());
+                    summary.failed_files += 1;
+                    tracing::warn!(
+                        path = %file.path.display(),
+                        from = file.from,
+                        to = file.to,
+                        failed_files = summary.failed_files,
+                        error = %format!("{err:#}"),
+                        "skipping corrupted or unreadable Galexie file"
+                    );
+                    continue;
+                }
+            };
 
             let mut events = Vec::new();
             let mut ledger_count = 0u64;
@@ -465,6 +514,12 @@ async fn backfill_range<S: EventSink>(
             summary.events += events.len();
             summary.stored += stored;
             summary.decode_errors += decode_errors;
+            if decode_errors > 0 {
+                summary.file_decode_errors.push(FileDecodeErrors {
+                    path: file.path.clone(),
+                    decode_errors,
+                });
+            }
             tracing::info!(
                 file = summary.files,
                 path = %file.path.display(),
@@ -484,6 +539,13 @@ async fn backfill_range<S: EventSink>(
     }
 
     warn_missing(next_expected, u64::from(to));
+    if summary.files == 0 && summary.failed_files > 0 {
+        return Err(anyhow!(
+            "backfill failed: all {} Galexie file(s) could not be read; \
+             resume with --from {resume_from} --to {to}",
+            summary.failed_files
+        ));
+    }
     Ok(summary)
 }
 
@@ -899,33 +961,45 @@ mod tests {
             summary,
             Summary {
                 files: 2,
+                failed_files: 0,
                 ledgers: 3,
                 events: 3,
                 stored: 3,
                 decode_errors: 0,
+                file_decode_errors: vec![],
             }
         );
     }
 
     #[tokio::test]
     async fn backfill_summary_counts_decode_errors_per_file() {
-        struct DecodeErrorSink;
+        struct DecodeErrorSink {
+            per_call_errors: Vec<u64>,
+            call: usize,
+        }
         impl EventSink for DecodeErrorSink {
             async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+                let decode_errors = self.per_call_errors[self.call];
+                self.call += 1;
                 Ok(StoreOutcome {
-                    stored: 1,
-                    decode_errors: events.len() as u64 - 1,
+                    stored: events.len() as u64,
+                    decode_errors,
                 })
             }
         }
 
         let store = TempStore::new("backfill-decode-errors");
         write_ledgers(&store, "FFFFFF3F", &[192, 193]);
-        let mut sink = DecodeErrorSink;
+        write_ledgers(&store, "FFFFFF3D", &[194]);
+        write_ledgers(&store, "FFFFFF3C", &[195, 196]);
+        let mut sink = DecodeErrorSink {
+            per_call_errors: vec![1, 0, 2],
+            call: 0,
+        };
         let summary = backfill_range(
             &GalexieStore::new(&store.0),
             192,
-            193,
+            196,
             &watched(),
             &mut sink,
         )
@@ -934,21 +1008,154 @@ mod tests {
         assert_eq!(
             summary,
             Summary {
-                files: 1,
-                ledgers: 2,
-                events: 2,
-                stored: 1,
-                decode_errors: 1,
+                files: 3,
+                failed_files: 0,
+                ledgers: 5,
+                events: 5,
+                stored: 5,
+                decode_errors: 3,
+                file_decode_errors: vec![
+                    FileDecodeErrors {
+                        path: store.0.join(PARTITION).join("FFFFFF3F--192-193.xdr.zst"),
+                        decode_errors: 1,
+                    },
+                    FileDecodeErrors {
+                        path: store.0.join(PARTITION).join("FFFFFF3C--195-196.xdr.zst"),
+                        decode_errors: 2,
+                    },
+                ],
+            }
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn repository_sink_counts_only_actual_decode_error_rows(pool: sqlx::PgPool) {
+        let valid_transfer = serde_json::json!({
+            "topic": ["AAAADwAAAAh0cmFuc2Zlcg=="],
+            "value": "AAAAAwAAABk=",
+        })
+        .to_string();
+        // A valid event whose contract named its topic "decode_error".
+        let named_decode_error = serde_json::json!({
+            "topic": ["AAAADwAAAAxkZWNvZGVfZXJyb3I="],
+            "value": "AAAAAwAAAAE=",
+        })
+        .to_string();
+        let make_raw = |event_id: &str, ledger_seq: u64, payload: &str| RawEvent {
+            event_id: event_id.to_string(),
+            ledger_seq,
+            ledger_closed_at: "2026-04-17T00:00:00Z".to_string(),
+            tx_hash: format!("tx-{event_id}"),
+            contract_id: "CBACKFILL1".to_string(),
+            xdr_payload: payload.to_string(),
+        };
+
+        let events = vec![
+            make_raw("0000000200-0000000001", 200, &valid_transfer),
+            make_raw("0000000200-0000000002", 200, "not-valid-xdr"),
+            make_raw("0000000201-0000000001", 201, &named_decode_error),
+            make_raw("0000000201-0000000002", 201, "{malformed"),
+        ];
+
+        let mut sink = RepositorySink {
+            repository: EventRepository::new(pool.clone()),
+            decoder: crate::ingest::decoder::XdrDecoder::new(),
+        };
+        let outcome = sink.store(&events).await.unwrap();
+        assert_eq!(
+            outcome,
+            StoreOutcome {
+                stored: 4,
+                decode_errors: 2
+            }
+        );
+
+        let db_decode_errors: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM contract_events
+             WHERE event_type = 'decode_error' AND topics IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(db_decode_errors, 2);
+    }
+
+    #[tokio::test]
+    async fn backfill_skips_corrupted_and_gzipped_files_and_continues() {
+        let store = TempStore::new("backfill-corrupt-skip");
+        write_ledgers(&store, "FFFFFF3E", &[193, 194]);
+        let corrupt = store.0.join(PARTITION).join("FFFFFF3C--195-196.xdr.zst");
+        std::fs::write(&corrupt, b"not zstd").unwrap();
+        // Gzip magic header (0x1f 0x8b) in a `.xdr.zst` file cannot be zstd-decompressed.
+        let gzipped = store.0.join(PARTITION).join("FFFFFF3A--197.xdr.zst");
+        std::fs::write(&gzipped, [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]).unwrap();
+        write_ledgers(&store, "FFFFFF39", &[198, 199]);
+
+        let mut sink = RecordingSink::default();
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            193,
+            199,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0, vec![vec![193, 194], vec![198, 199]]);
+        assert_eq!(
+            summary,
+            Summary {
+                files: 2,
+                failed_files: 2,
+                ledgers: 4,
+                events: 4,
+                stored: 4,
+                decode_errors: 0,
+                file_decode_errors: vec![],
             }
         );
     }
 
     #[tokio::test]
-    async fn backfill_keeps_earlier_files_when_a_later_one_fails() {
-        let store = TempStore::new("backfill-corrupt");
+    async fn backfill_skips_corrupted_tail_file_without_double_counting() {
+        let store = TempStore::new("backfill-corrupt-tail");
         write_ledgers(&store, "FFFFFF3E", &[193, 194]);
         let corrupt = store.0.join(PARTITION).join("FFFFFF3C--195-196.xdr.zst");
         std::fs::write(&corrupt, b"not zstd").unwrap();
+
+        let mut sink = RecordingSink::default();
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            193,
+            196,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0, vec![vec![193, 194]]);
+        assert_eq!(
+            summary,
+            Summary {
+                files: 1,
+                failed_files: 1,
+                ledgers: 2,
+                events: 2,
+                stored: 2,
+                decode_errors: 0,
+                file_decode_errors: vec![],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_fails_when_every_file_is_corrupted() {
+        let store = TempStore::new("backfill-all-corrupt");
+        let partition = store.0.join(PARTITION);
+        std::fs::create_dir_all(&partition).unwrap();
+        std::fs::write(partition.join("FFFFFF3E--193-194.xdr.zst"), b"not zstd").unwrap();
+        std::fs::write(partition.join("FFFFFF3C--195-196.xdr.zst"), b"also broken").unwrap();
 
         let mut sink = RecordingSink::default();
         let error = backfill_range(
@@ -960,8 +1167,50 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert!(sink.0.is_empty());
+        let message = format!("{error:#}");
+        assert!(message.contains("all 2 Galexie file(s)"), "{message}");
+        assert!(
+            message.contains("resume with --from 193 --to 196"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_keeps_earlier_files_when_sink_store_fails() {
+        struct FailingSecondSink {
+            inner: RecordingSink,
+            calls: usize,
+        }
+        impl EventSink for FailingSecondSink {
+            async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Err(anyhow!("database connection lost"));
+                }
+                self.inner.store(events).await
+            }
+        }
+
+        let store = TempStore::new("backfill-sink-fail");
+        write_ledgers(&store, "FFFFFF3E", &[193, 194]);
+        write_ledgers(&store, "FFFFFF3C", &[195, 196]);
+
+        let mut sink = FailingSecondSink {
+            inner: RecordingSink::default(),
+            calls: 0,
+        };
+        let error = backfill_range(
+            &GalexieStore::new(&store.0),
+            193,
+            196,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
-            sink.0,
+            sink.inner.0,
             vec![vec![193, 194]],
             "the first file is already stored"
         );
@@ -1044,10 +1293,12 @@ mod tests {
             summary,
             Summary {
                 files: 3,
+                failed_files: 0,
                 ledgers: 4,
                 events: 4,
                 stored: 4,
                 decode_errors: 0,
+                file_decode_errors: vec![],
             }
         );
     }
