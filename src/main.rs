@@ -3,6 +3,7 @@ mod config;
 mod ingest;
 mod metrics;
 mod storage;
+mod timestamps;
 mod types;
 
 // With `panic = "abort"`, a panic in one request handler would kill the whole
@@ -29,9 +30,17 @@ async fn main() -> Result<()> {
     // Load .env if present; real environment variables take precedence.
     dotenvy::dotenv().ok();
 
-    if std::env::args().nth(1).as_deref() == Some("backfill") {
-        init_tracing();
-        return ingest::backfill::run(&std::env::args().skip(2).collect::<Vec<_>>()).await;
+    let command_args = || std::env::args().skip(2).collect::<Vec<_>>();
+    match std::env::args().nth(1).as_deref() {
+        Some("backfill") => {
+            init_tracing();
+            return ingest::backfill::run(&command_args()).await;
+        }
+        Some("redecode") => {
+            init_tracing();
+            return ingest::redecode::run(&command_args()).await;
+        }
+        _ => {}
     }
 
     // Initialize tracing
@@ -75,6 +84,7 @@ async fn main() -> Result<()> {
         db_pool.clone(),
         listener_status.clone(),
         &config.cors_allowed_origins,
+        config.events_query_timeout,
     );
     let tcp = TcpListener::bind(config.api_addr).await?;
     info!("REST API listening on http://{}", config.api_addr);

@@ -4,6 +4,7 @@ use axum::{
     Json,
 };
 use serde::Serialize;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -12,6 +13,9 @@ pub enum ApiError {
     BadRequest(String),
     #[error("Internal server error: {0}")]
     Internal(#[from] anyhow::Error),
+    /// The database did not answer within the configured deadline.
+    #[error("the database did not answer within {0:?}")]
+    Timeout(Duration),
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +36,14 @@ impl IntoResponse for ApiError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
                     "An internal server error occurred".to_string(),
+                )
+            }
+            ApiError::Timeout(_) => {
+                tracing::warn!("{self}");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "timeout",
+                    "The query took too long; narrow the filters or try again later".to_string(),
                 )
             }
         };

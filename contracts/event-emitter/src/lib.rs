@@ -86,10 +86,13 @@ impl EventEmitter {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::{ApprovalPayload, AssetAmount, EventEmitter, EventEmitterClient, SwapPayload};
     use soroban_sdk::{
         symbol_short,
         testutils::{Address as _, Events},
+        xdr::{Limits, WriteXdr},
         Address, Env, String, Symbol, TryFromVal, Val, Vec as SorobanVec,
     };
 
@@ -105,6 +108,31 @@ mod tests {
         assert_eq!(events.len(), 1, "sample contract should publish one event");
         let (_, topics, data) = events.into_iter().next().unwrap();
         (topics, data)
+    }
+
+    /// Compares the event the contract just emitted with its committed XDR
+    /// fixture, which the indexer's decoder tests read. Run with
+    /// `UPDATE_FIXTURES=1` to write the fixture instead; see docs/event-schema.md.
+    fn check_fixture(env: &Env, name: &str) {
+        let events = env.to_snapshot().events.0;
+        assert_eq!(events.len(), 1, "sample contract should publish one event");
+        let xdr = events[0].event.to_xdr_base64(Limits::none()).unwrap();
+        let fixture = std::format!("{xdr}\n");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/event-schema")
+            .join(name)
+            .with_extension("b64");
+        if std::env::var_os("UPDATE_FIXTURES").is_some_and(|value| value == "1") {
+            std::fs::write(&path, &fixture).unwrap();
+        }
+        let committed = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            committed,
+            fixture,
+            "{} is missing or out of date; see docs/event-schema.md to regenerate it",
+            path.display()
+        );
     }
 
     #[test]
@@ -132,6 +160,7 @@ mod tests {
         let payload = AssetAmount::try_from_val(&env, &data).unwrap();
         assert_eq!(payload.asset, usdc);
         assert_eq!(payload.amount, 10_000_000);
+        check_fixture(&env, "transfer");
     }
 
     #[test]
@@ -154,6 +183,7 @@ mod tests {
         let payload = AssetAmount::try_from_val(&env, &data).unwrap();
         assert_eq!(payload.asset, usdc);
         assert_eq!(payload.amount, 50_000_000);
+        check_fixture(&env, "mint");
     }
 
     #[test]
@@ -186,6 +216,7 @@ mod tests {
         assert_eq!(payload.amount_in, 10_000_000);
         assert_eq!(payload.amount_out, 9_960_000);
         assert_eq!(payload.max_slippage_bps, 50);
+        check_fixture(&env, "swap");
     }
 
     #[test]
@@ -214,5 +245,6 @@ mod tests {
         assert_eq!(payload.asset, usdc);
         assert_eq!(payload.amount, 25_000_000);
         assert_eq!(payload.expires_at_ledger, 1_234_567);
+        check_fixture(&env, "approve");
     }
 }

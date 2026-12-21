@@ -11,7 +11,7 @@ tokio = { version = "1.0", features = ["full"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 # Database logic (PostgreSQL)
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "chrono", "json"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "time", "json"] }
 
 # Stellar RPC client and the XDR types the decoder reads (#32).
 stellar-rpc-client = "30.0.0"
@@ -22,7 +22,7 @@ zstd = "0.14"
 # Utilities
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -36,12 +36,22 @@ tower-http = { version = "0.7", features = ["catch-panic", "cors"] }
 [dev-dependencies]
 # Paused time in tests.
 tokio = { version = "1.0", features = ["test-util"] }
+time = { version = "0.3", features = ["macros"] }
 
 [workspace]
 # The indexer is the root package. Sample contracts are separate crates so the
 # indexer binary does not compile contract code.
 members = [".", "contracts/event-emitter"]
+exclude = ["vendor"]
 resolver = "2"
+
+# stellar-rpc-client pulls in serde-aux with its default features, which enable
+# the unmaintained chrono (RUSTSEC-2026-0543) although the client uses none of
+# the date helpers. Cargo cannot turn off a transitive default feature, so this
+# is serde-aux 4.7.0 unmodified except for `default = []`. Remove it once
+# stellar-rpc-client stops enabling that feature.
+[patch.crates-io]
+serde-aux = { path = "vendor/serde-aux" }
 
 # Cargo reads profiles only from the workspace root, so this applies to every
 # member. These are settings for a long-running server.

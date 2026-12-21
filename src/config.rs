@@ -3,16 +3,14 @@ use axum::http::HeaderValue;
 use std::net::SocketAddr;
 use std::{env, ffi::OsString, fmt, path::PathBuf, time::Duration};
 
-/// Ceiling we accept for the per-query deadline. A value above this
-/// would make the timeout meaningless (the client's own TCP read
-/// timeout would fire first) and lets a pathological filter hold
-/// a database connection for most of an hour — exactly what #130
-/// closes.
+/// Ceiling we accept for the `/events` deadline. A value above this
+/// would make the timeout meaningless, because the client's own TCP
+/// read timeout would fire first.
 const EVENTS_QUERY_TIMEOUT_MAX_MS: u64 = 10 * 60 * 1_000;
 
-/// Default per-query deadline for `/events`. Conservative: longer
-/// than any healthy query we have observed, short enough that a
-/// stuck one releases its connection before the pool drains.
+/// Default deadline for the `/events` queries. Conservative: longer
+/// than any healthy request we have observed, short enough that a
+/// client is not left waiting on a stuck one.
 const EVENTS_QUERY_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 
 #[derive(Clone)]
@@ -24,10 +22,11 @@ pub struct Config {
     pub galexie_dir: Option<PathBuf>,
     /// Browser origins allowed to read the API. Empty means no CORS headers.
     pub cors_allowed_origins: Vec<HeaderValue>,
-    /// Per-query deadline for the `/events` endpoint (#130). The
-    /// handler cancels the query once this elapses and returns
-    /// 504 with a Problem+JSON body so the client knows it was
-    /// deadline-cut rather than crashed.
+    /// Deadline for the `/events` endpoint (#130), covering its count and
+    /// page queries together. Once it elapses the handler stops waiting and
+    /// returns 503 with `code: "timeout"`, so the client knows the request
+    /// was deadline-cut rather than crashed. PostgreSQL is not told to cancel
+    /// the statement: its pooled connection is reusable once that ends.
     pub events_query_timeout: Duration,
     pub poll_interval_ms: u64,
     pub rpc_batch_limit: usize,

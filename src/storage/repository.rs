@@ -28,6 +28,23 @@ pub struct SyncCheckpoint {
     pub cursor: Option<String>,
 }
 
+/// A stored `decode_error` row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DecodeErrorRow {
+    pub id: i64,
+    /// The payload as ingested, if the row has one.
+    pub raw_payload: Option<String>,
+}
+
+/// What a `decode_error` row decodes to now.
+#[derive(Debug, Clone)]
+pub struct Redecoded {
+    pub id: i64,
+    pub event_type: String,
+    /// Decoder output, as in [`DecodedEvent::data`].
+    pub data: Value,
+}
+
 impl EventRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -250,6 +267,68 @@ impl EventRepository {
 
         tx.commit().await?;
         Ok(stored)
+    }
+
+    /// Up to `limit` `decode_error` rows in `id` order, starting after `after_id`.
+    ///
+    /// Failed events are stored without topics. A row that has them is a decoded
+    /// event whose contract happens to name it `decode_error`.
+    pub async fn decode_errors_after(
+        &self,
+        after_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<DecodeErrorRow>> {
+        let rows = sqlx::query_as(
+            r#"SELECT id,
+                      CASE WHEN jsonb_typeof(data -> 'raw_payload') = 'string'
+                           THEN data ->> 'raw_payload' END AS raw_payload
+               FROM contract_events
+               WHERE event_type = 'decode_error' AND topics IS NULL
+                 AND ($1::bigint IS NULL OR id > $1)
+               ORDER BY id
+               LIMIT $2"#,
+        )
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Writes `event_type`, `topics` and `data` of rows that now decode, in one
+    /// statement, split the same way as at ingestion. Rows that are no longer
+    /// `decode_error` are skipped. Returns how many were updated.
+    pub async fn save_redecoded(&self, rows: &[Redecoded]) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut event_types = Vec::with_capacity(rows.len());
+        let mut topics_col = Vec::with_capacity(rows.len());
+        let mut data_col = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (topics, data) = split_topics(&row.data);
+            ids.push(row.id);
+            event_types.push(row.event_type.as_str());
+            topics_col.push(topics);
+            data_col.push(Json(data));
+        }
+
+        let updated = sqlx::query(
+            r#"UPDATE contract_events AS e
+               SET event_type = d.event_type, topics = d.topics, data = d.data
+               FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::jsonb[])
+                    AS d(id, event_type, topics, data)
+               WHERE e.id = d.id AND e.event_type = 'decode_error' AND e.topics IS NULL"#,
+        )
+        .bind(ids)
+        .bind(event_types)
+        .bind(topics_col)
+        .bind(data_col)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(updated)
     }
 }
 
@@ -769,5 +848,61 @@ mod tests {
             .unwrap();
         let age = repo.checkpoint_age().await.unwrap().unwrap();
         assert!(age >= Duration::from_secs(600), "{age:?}");
+    }
+
+    /// `created_at` stays `TIMESTAMPTZ`, and its JSON text stays what the API
+    /// returned when the rows were read with chrono.
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn created_at_is_timestamptz_and_serializes_as_before(pool: PgPool) {
+        sqlx::query("INSERT INTO ledgers (sequence, timestamp) VALUES (1, NOW())")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cases = [
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+            ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.500Z"),
+            (
+                "2026-01-01T05:30:00.1234+05:30",
+                "2026-01-01T00:00:00.123400Z",
+            ),
+            ("2026-01-01T00:00:00.000001Z", "2026-01-01T00:00:00.000001Z"),
+        ];
+        for (created_at, _) in cases {
+            sqlx::query(
+                "INSERT INTO contract_events (event_id, ledger_seq, tx_hash, contract_id, created_at)
+                 VALUES ($1, 1, 'tx', 'CTIME', $1::timestamptz)",
+            )
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let column_types: Vec<String> = sqlx::query_scalar(
+            "SELECT data_type FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND (table_name, column_name) IN
+                   (('contract_events', 'created_at'), ('ledgers', 'timestamp'))",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(column_types, ["timestamp with time zone"; 2]);
+
+        let filters = EventFilters {
+            limit: 10,
+            ..Default::default()
+        };
+        let events = EventRepository::new(pool)
+            .get_events_by_contract_filtered("CTIME", &filters)
+            .await
+            .unwrap();
+        let returned: Vec<Value> = events
+            .iter()
+            .rev() // newest first, so reversed is insertion order
+            .map(|event| serde_json::to_value(event).unwrap()["created_at"].clone())
+            .collect();
+        assert_eq!(returned, cases.map(|(_, expected)| expected));
     }
 }

@@ -4,6 +4,7 @@ use crate::{
     config::Config,
     ingest::galexie::{read_file, GalexieStore},
     storage::EventRepository,
+    timestamps,
     types::RawEvent,
 };
 use anyhow::{anyhow, Context, Result};
@@ -12,6 +13,7 @@ use stellar_xdr::{
     ContractEvent, ContractEventBody, LedgerCloseMeta, Limits, TransactionEventStage,
     TransactionMeta, WriteXdr,
 };
+use time::OffsetDateTime;
 
 /// Event id in the format Soroban RPC's `getEvents` uses: `<TOID>-<event index>`.
 ///
@@ -266,9 +268,9 @@ pub fn ledger_closed_at(meta: &LedgerCloseMeta) -> Result<String> {
         LedgerCloseMeta::V2(m) => m.ledger_header.header.scp_value.close_time.0,
     };
     let secs = i64::try_from(close_time).context("ledger close time out of range")?;
-    let at = chrono::DateTime::from_timestamp(secs, 0)
-        .ok_or_else(|| anyhow!("invalid ledger close time {close_time}"))?;
-    Ok(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    let at = OffsetDateTime::from_unix_timestamp(secs)
+        .with_context(|| format!("invalid ledger close time {close_time}"))?;
+    Ok(timestamps::to_rfc3339(at))
 }
 
 /// Replays a range of Galexie ledger-close metadata through the normal event repository.
