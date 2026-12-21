@@ -319,6 +319,47 @@ mod tests {
         );
     }
 
+    /// A stale `decode_error` row that already has topics set must still be
+    /// updated rather than skipped (#235).
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn a_decode_error_row_with_topics_is_still_redecoded(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO ledgers (sequence, timestamp) VALUES (7, NOW()) ON CONFLICT DO NOTHING",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO contract_events (event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data)
+             VALUES ('legacy-error', 7, 'tx', 'CREDECODE', 'decode_error', '[\"legacy\"]', $1)
+             RETURNING id",
+        )
+        .bind(error_data(BROKEN))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let repository = EventRepository::new(pool.clone());
+        let updated = repository
+            .save_redecoded(&[Redecoded {
+                id,
+                event_type: "transfer".to_string(),
+                data: json!({ "topics": ["transfer"], "value": 25 }),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(
+            stored(&pool, id).await,
+            (
+                Some("transfer".to_string()),
+                Some(r#"["transfer"]"#.to_string()),
+                Some(json!(25))
+            )
+        );
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "needs PostgreSQL: set DATABASE_URL"]
     async fn a_value_postgres_refuses_does_not_block_the_rest_of_its_batch(pool: PgPool) {
