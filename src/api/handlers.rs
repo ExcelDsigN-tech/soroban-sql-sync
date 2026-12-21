@@ -182,6 +182,7 @@ struct EventQuery {
 #[derive(Debug, Serialize)]
 struct EventListResponse {
     contract_id: String,
+    /// Total number of matching events across all pages under the active query filters.
     total: i64,
     page: i64,
     page_size: i64,
