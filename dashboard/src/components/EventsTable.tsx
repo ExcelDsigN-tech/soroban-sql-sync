@@ -21,6 +21,13 @@ export function formatData(data: unknown): string {
   }
 }
 
+export function formatLastRefreshedAt(value: string | null | undefined): string {
+  if (!value) return 'Unavailable';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Unavailable';
+  return date.toLocaleString();
+}
+
 const short = (value: string) => (value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value);
 
 /**
@@ -73,7 +80,7 @@ export function EventsTable({
         <h2 id={`${listId}-title`} className="text-base font-semibold">Recent events</h2>
         <p className="text-xs text-slate-500">
           Last refreshed:{' '}
-          {lastRefreshedAt ? new Date(lastRefreshedAt).toLocaleString() : '—'}
+          {formatLastRefreshedAt(lastRefreshedAt)}
         </p>
       </div>
 

@@ -11,7 +11,7 @@ export function App() {
   const { state, refresh } = useHealth(refreshSeconds * 1000);
   const lastRefreshedAt =
     state.kind === 'ready'
-      ? state.health.last_refreshed_at ?? state.checkedAt.toISOString()
+      ? state.health.last_refreshed_at ?? null
       : null;
 
   return (

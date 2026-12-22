@@ -44,12 +44,15 @@ impl IntoResponse for ApiError {
             }
             ApiError::TimeoutInPhase(_, phase) => {
                 tracing::warn!("{self}");
+                let message = match *phase {
+                    "count" => "The count query took too long; narrow the filters or reduce the matching dataset",
+                    "page" => "The page query took too long; reduce the page size or narrow the filters",
+                    _ => "The events query took too long; narrow the filters and try again",
+                };
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "timeout",
-                    format!(
-                        "The {phase} query took too long; narrow the filters or reduce page_size and try again"
-                    ),
+                    message.to_string(),
                 )
             }
         };
