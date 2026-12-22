@@ -5,7 +5,7 @@ export type EventsState =
   | { kind: 'idle' }
   | { kind: 'loading' }
   | { kind: 'error'; message: string }
-  | { kind: 'ready'; page: EventPage; refreshError?: string };
+  | { kind: 'ready'; page: EventPage; refreshError?: string; stale?: boolean };
 
 /**
  * Loads one page of `GET /events/{contract_id}` whenever the contract, page or
@@ -41,9 +41,10 @@ export function useEvents(
       (error: unknown) => {
         if (controller.signal.aborted) return;
         const message = error instanceof Error ? error.message : String(error);
+        // #232: always surface a stale marker; keep the last page visible.
         setState((current) =>
-          !showLoading && current.kind === 'ready'
-            ? { ...current, refreshError: message }
+          current.kind === 'ready'
+            ? { ...current, refreshError: message, stale: true }
             : { kind: 'error', message },
         );
       },
