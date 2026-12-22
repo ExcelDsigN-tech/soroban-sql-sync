@@ -681,4 +681,161 @@ mod tests {
         assert!(parse_cors_origins("http://[::1]:5173").is_ok());
         assert!(parse_cors_origins("http://[::1]:abc").is_err());
     }
+
+    /// Error message produced with `extra` overriding `REQUIRED` (`lookup`
+    /// returns the first matching pair).
+    fn config_error(extra: &[(&str, &str)]) -> String {
+        let mut pairs: Vec<(&str, &str)> = extra.to_vec();
+        pairs.extend_from_slice(&REQUIRED);
+        Config::from_lookup(lookup(&pairs)).unwrap_err().to_string()
+    }
+
+    #[cfg(unix)]
+    fn invalid_utf8() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    }
+
+    /// These two variables are only checked for presence and valid Unicode, so
+    /// a non-Unicode value takes the same by-name error path as an unset value.
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_database_url_and_soroban_rpc_url_are_rejected_by_name() {
+        for name in ["DATABASE_URL", "SOROBAN_RPC_URL"] {
+            let err = Config::from_lookup(|key| {
+                if key == name {
+                    return Some(invalid_utf8());
+                }
+                REQUIRED
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, value)| OsString::from(*value))
+            })
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err, format!("{name} environment variable not set"));
+            assert!(err.contains(name));
+        }
+    }
+
+    #[test]
+    fn invalid_contract_ids_are_rejected_by_name() {
+        let valid = REQUIRED[2].1;
+        let mixed = format!("{valid},CA123");
+        for bad in [
+            "",
+            " ",
+            " , ",
+            ",,",
+            "CA123",
+            "not-a-contract",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYD",
+            &mixed,
+        ] {
+            let err = config_error(&[("CONTRACT_IDS", bad)]);
+            assert!(err.contains("CONTRACT_IDS"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_api_addr_values_are_rejected_by_name() {
+        for bad in [
+            "",
+            "localhost",
+            "3000",
+            "127.0.0.1",
+            "127.0.0.1:",
+            "127.0.0.1:abc",
+            "127.0.0.1:65536",
+            "999.999.999.999:3000",
+            "[::1]",
+            "not an address",
+        ] {
+            let err = config_error(&[("API_ADDR", bad)]);
+            assert!(err.contains("API_ADDR"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_events_query_timeout_values_are_rejected_by_name() {
+        for bad in [
+            "",
+            " ",
+            "0",
+            "-500",
+            "not a number",
+            "1.5",
+            "600001",
+            "99999999999",
+            "18446744073709551616",
+        ] {
+            let err = config_error(&[("EVENTS_QUERY_TIMEOUT_MS", bad)]);
+            assert!(err.contains("EVENTS_QUERY_TIMEOUT_MS"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_poll_interval_values_are_rejected_by_name() {
+        for bad in ["0", "-1", "not a number", "1.5", "18446744073709551616"] {
+            let err = config_error(&[("POLL_INTERVAL_MS", bad)]);
+            assert!(err.contains("POLL_INTERVAL_MS"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_rpc_batch_limit_values_are_rejected_by_name() {
+        for bad in ["0", "10001", "99999999999", "-5", "nope", "1.5"] {
+            let err = config_error(&[("RPC_BATCH_LIMIT", bad)]);
+            assert!(err.contains("RPC_BATCH_LIMIT"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_database_max_connections_values_are_rejected_by_name() {
+        for bad in ["0", "1", "4294967296", "-1", "many", "1.5"] {
+            let err = config_error(&[("DATABASE_MAX_CONNECTIONS", bad)]);
+            assert!(err.contains("DATABASE_MAX_CONNECTIONS"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_cors_allowed_origins_values_are_rejected_by_name() {
+        for bad in [
+            "*",
+            "https://*.example.com",
+            "localhost:5173",
+            "https://",
+            "https://example.com/",
+            "https://example.com/app",
+            "https://user@example.com",
+            "https://example.com?x=1",
+            "https://example.com#frag",
+            "http://localhost:abc",
+            "http://localhost:99999",
+            "http://localhost:5173, *",
+        ] {
+            let err = config_error(&[("CORS_ALLOWED_ORIGINS", bad)]);
+            assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_config_values_report_by_name_and_bounds() {
+        for (name, bad, bound) in [
+            ("EVENTS_QUERY_TIMEOUT_MS", "600001", "600000ms ceiling"),
+            ("POLL_INTERVAL_MS", "0", "between 1 and"),
+            ("RPC_BATCH_LIMIT", "10001", "between 1 and 10000"),
+            ("DATABASE_MAX_CONNECTIONS", "1", "between 2 and"),
+            (
+                "DATABASE_MAX_CONNECTIONS",
+                "4294967296",
+                "between 2 and 4294967295",
+            ),
+        ] {
+            let err = config_error(&[(name, bad)]);
+            assert!(err.contains(name), "{name}={bad}: {err}");
+            assert!(err.contains(bound), "{name}={bad}: {err}");
+        }
+    }
 }
