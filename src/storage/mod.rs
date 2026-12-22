@@ -5,5 +5,6 @@ pub mod repository;
 
 pub use models::ContractEvent;
 pub use repository::{
-    EventFilters, EventRepository, QueryPhaseTracker, QueryTimeoutError, Redecoded, SyncCheckpoint,
+    check_composite_index_usage, EventFilters, EventRepository, QueryPhaseTracker,
+    QueryTimeoutError, Redecoded, SyncCheckpoint,
 };

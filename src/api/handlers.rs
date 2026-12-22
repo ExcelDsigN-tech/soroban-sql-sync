@@ -231,7 +231,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
         anyhow::Ok((latest_ledger, state.store.checkpoint_age().await?))
     };
 
-    let (is_transient, error) = match tokio::time::timeout(HEALTH_DB_TIMEOUT, checks).await {
+    let error = match tokio::time::timeout(HEALTH_DB_TIMEOUT, checks).await {
         Ok(Ok((latest_ledger, checkpoint_age))) => {
             let ingestion = ingestion_state(running_for, checkpoint_age);
             let status = if ingestion == "running" {
@@ -249,22 +249,30 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
                 }),
             );
         }
-        Ok(Err(error)) => (false, error),
-        Err(_) => (true, anyhow::anyhow!("no answer within {HEALTH_DB_TIMEOUT:?}")),
+        Ok(Err(error)) => error,
+        // #231: a timeout or transient ping failure is not an unreachable
+        // database. Stored events are still served, so report degraded 200.
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(HealthResponse {
+                    status: "degraded".to_string(),
+                    database: "slow".to_string(),
+                    ingestion: ingestion_state(running_for, None).to_string(),
+                    latest_ledger: None,
+                }),
+            )
+        }
     };
 
-    tracing::error!("health check: database unavailable (transient={is_transient}): {error:#}");
-    let ingestion = if is_transient {
-        "degraded"
-    } else {
-        running_for.map_or("stopped", |_| "stalled")
-    };
-    let status = if is_transient { "degraded" } else { "unavailable" };
+    tracing::error!("health check: database unavailable: {error:#}");
+    // The listener cannot store anything without the database.
+    let ingestion = running_for.map_or("stopped", |_| "stalled");
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(HealthResponse {
-            status: status.to_string(),
-            database: status.to_string(),
+            status: "unavailable".to_string(),
+            database: "unavailable".to_string(),
             ingestion: ingestion.to_string(),
             latest_ledger: None,
         }),
@@ -780,21 +788,37 @@ mod tests {
 
     // Paused time skips the timeout instead of waiting for it.
     #[tokio::test(start_paused = true)]
-    async fn health_returns_503_when_the_database_is_down_or_does_not_answer() {
-        for database in [Database::Down, Database::Hanging] {
-            let (router, _running) = health_router(database, Some(Duration::ZERO));
-            let (status, body) = get_health(&router).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                body,
-                serde_json::json!({
-                    "status": "unavailable",
-                    "database": "unavailable",
-                    "ingestion": "stalled",
-                    "latest_ledger": null,
-                })
-            );
-        }
+    async fn health_returns_503_when_the_database_is_down() {
+        let (router, _running) = health_router(Database::Down, Some(Duration::ZERO));
+        let (status, body) = get_health(&router).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": "unavailable",
+                "database": "unavailable",
+                "ingestion": "stalled",
+                "latest_ledger": null,
+            })
+        );
+    }
+
+    // #231: a database that does not answer in time is slow, not unreachable;
+    // stored events can still be served, so this is a degraded 200.
+    #[tokio::test(start_paused = true)]
+    async fn health_is_degraded_when_the_database_does_not_answer_in_time() {
+        let (router, _running) = health_router(Database::Hanging, Some(Duration::ZERO));
+        let (status, body) = get_health(&router).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": "degraded",
+                "database": "slow",
+                "ingestion": "running",
+                "latest_ledger": null,
+            })
+        );
     }
 
     #[tokio::test]
