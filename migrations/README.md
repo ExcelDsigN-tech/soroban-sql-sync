@@ -53,7 +53,7 @@ One row per Soroban contract event.
 
 Indexes: `contract_id`, `(contract_id, ledger_seq DESC, id DESC)`, `ledger_seq`, `created_at`, `event_type`, `event_id` (unique)
 
-Both indexes that start with `contract_id` are in use: the composite one for pages and ledger ranges, the smaller one for counts. See the [query plans](../docs/events-index-plans.md) before dropping either.
+Both indexes that start with `contract_id` are in use: the composite one for pages and ledger ranges, the smaller one for counts. See the [query plans](../docs/events-index-plans.md) before dropping either, or run `./scripts/verify-composite-index.sh` against a live database to inspect `pg_stat_user_indexes` and `EXPLAIN` output. The unique index `idx_contract_events_event_id` serves both idempotent inserts (`ON CONFLICT (event_id) DO NOTHING`) and single-event lookups (`WHERE event_id = $1`).
 
 ### `transaction_meta`
 Metadata for transactions that contain contract events.

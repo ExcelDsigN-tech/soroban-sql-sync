@@ -98,7 +98,11 @@ the tail of the range while a run is in progress, backfill automatically
 resurveys the remaining `next_ledger..=to` range until no new tail files appear.
 Files added behind `next_ledger` to fill an earlier gap are not picked up
 retroactively—rerun `backfill --from <gap_start> --to <gap_end>` for those. Each file is
-logged as it completes (`backfilled file`, with `next_ledger`). Ledgers the
+logged as it completes (`backfilled file`, with `decode_errors` and `next_ledger`). Corrupted
+or unreadable `.xdr.zst` files are logged and skipped so remaining files still process, and
+the final `backfill finished` summary reports total `failed_files`, total `decode_errors`, and
+a per-file breakdown for any files that contained `decode_error` rows (the command fails only
+if every file failed to read or a database write fails). Ledgers the
 store does not have are logged as ranges. If a run stops part way, the error
 names the ledger to resume at, for example `resume with --from 500064 --to
 500100`. Rerun with that range. Since stored event IDs are ignored, an overlap
