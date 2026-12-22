@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Base64 XDR fixtures of the sample contract's events. Contract tests check them against what the contract emits, and a decoder test checks them against the documented output (#214).
 - `I256` and `U256` values decode to exact decimal strings instead of landing as `decode_error` (#215).
 - `Error`, `ContractInstance`, `LedgerKeyContractInstance`, `LedgerKeyNonce` and `ExecutableTag` values decode to objects with a `type` tag instead of landing as `decode_error`. The shapes are in `docs/event-schema.md` (#216).
+- `GET /events` returns each event's `event_id` and `ledger_closed_at`, and unknown routes answer a JSON 404 with `code: "not_found"` (#226).
+- A database test checks that looking up an event by its RPC id uses the unique `idx_contract_events_event_id` index (#263).
+- The dashboard shows when health was last refreshed, using `last_refreshed_at` from `/health` when present and otherwise the time of the last check (#263).
+- `scripts/verify-composite-index.sh` and a startup check report whether the composite `contract_events` index is used (#260).
+- Backfill logs decode errors per Galexie file and reports `failed_files` and `files_with_decode_errors` in its final summary (#260).
 
 ### Changed
 
@@ -31,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Timestamps use `time` instead of the unmaintained `chrono`, and the `RUSTSEC-2026-0543` exception is gone from `deny.toml`. Column types and the API's RFC 3339 output are unchanged. `serde-aux` is patched to `vendor/serde-aux`, the published crate without its default `chrono` feature (#212).
 - Backfill streams the range one Galexie file at a time, logs progress per file, and on failure names the `--from` ledger to resume at, so memory use no longer grows with the range (#144).
 - Backfill surveys the Galexie store once and then lists only the directory it is reading, instead of walking the whole store for every file (#217).
+- The backfill config no longer needs `SOROBAN_RPC_URL`, and the RPC URL is redacted from `Debug` output and logs (#224).
+- `GET /events` timeouts say whether the count or the page query ran out of time, and PostgreSQL cancels the query when the deadline passes (#238, #239).
+- Backfill picks up Galexie files added during a run, and skips corrupted files with a warning instead of stopping (#239, #260).
 
 ### Fixed
 
@@ -43,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docs that no longer matched the code: the CONTRIBUTING commit format and the `RUST_LOG` note in `.env.example` (#83).
 - Link the split sub-issues from ROADMAP and ARCHITECTURE (#80).
 - The Galexie reader handles Galexie's default one-ledger-per-file names (`FFF85EDF--500000.xdr.zst`) and logs `.zst` files whose names are not SEP-54 ledger files instead of skipping them silently (#107).
+- Non-numeric `page`, `page_size`, `from_ledger` or `to_ledger` answer a JSON 400 instead of plain text (#224).
+- The dashboard clamps to the last page when the total shrinks, and keeps the last health reading when a background refresh fails (#224, #239).
+- The poll failure message no longer assumes the RPC is the source, and `CORS_ALLOWED_ORIGINS` rejects origins with a non-numeric port (#259).
+- `GET /health` answers 200 with `status: "degraded"` on a transient database timeout, and 503 for other database errors (#259, #262).
+- `total` in `GET /events` is documented as the count matching the active filters (#262, #263).
 
 ## [0.1.0] - 2026-12-15
 
