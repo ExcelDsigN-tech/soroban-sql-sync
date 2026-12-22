@@ -350,23 +350,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_from_env() {
-        env::remove_var("API_ADDR");
-        // Keep a real DATABASE_URL: the env is process-wide, and the database
-        // tests (`#[sqlx::test]`) running in parallel read it to connect.
-        if env::var("DATABASE_URL").is_err() {
-            env::set_var("DATABASE_URL", "postgres://localhost/test");
-        }
-        env::set_var("SOROBAN_RPC_URL", "https://soroban-rpc.stellar.org");
-        env::set_var(
-            "CONTRACT_IDS",
-            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC,CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR",
-        );
-
-        let config = Config::from_env();
-        assert!(config.is_ok());
-
-        let cfg = config.unwrap();
+    fn config_from_lookup_parses_contract_ids_and_defaults_api_addr() {
+        let pairs = [
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("SOROBAN_RPC_URL", "https://soroban-rpc.stellar.org"),
+            (
+                "CONTRACT_IDS",
+                "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC,CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR",
+            ),
+        ];
+        let cfg = Config::from_lookup(lookup(&pairs)).unwrap();
         assert_eq!(cfg.contract_ids.len(), 2);
         assert_eq!(cfg.api_addr.to_string(), "127.0.0.1:3000");
     }

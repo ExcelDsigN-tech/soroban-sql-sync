@@ -357,6 +357,9 @@ struct RepositorySink {
 
 impl EventSink for RepositorySink {
     async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+        if events.is_empty() {
+            return Ok(StoreOutcome::default());
+        }
         let mut decode_errors = 0u64;
         let batch = events
             .iter()
@@ -501,10 +504,13 @@ async fn backfill_range<S: EventSink>(
                 next_expected = sequence + 1;
             }
 
-            let outcome = sink
-                .store(&events)
-                .await
-                .with_context(|| resume(resume_from))?;
+            let outcome = if events.is_empty() {
+                StoreOutcome::default()
+            } else {
+                sink.store(&events)
+                    .await
+                    .with_context(|| resume(resume_from))?
+            };
             let stored = outcome.stored;
             let decode_errors = outcome.decode_errors;
             resume_from = next_expected;
@@ -881,10 +887,10 @@ mod tests {
         );
     }
 
-    /// A ledger `sequence` with one transaction emitting one watched event tagged `sequence`.
-    fn ledger_with_event(sequence: u32) -> LedgerCloseMeta {
+    /// A ledger `sequence` with one transaction emitting one event for `contract_id` tagged `sequence`.
+    fn ledger_with_event_for(sequence: u32, contract_id: &ContractId) -> LedgerCloseMeta {
         let mut meta = ledger(vec![v4(
-            vec![vec![event(Some(contract(1)), sequence)]],
+            vec![vec![event(Some(contract_id.clone()), sequence)]],
             vec![],
         )]);
         let LedgerCloseMeta::V1(m) = &mut meta else {
@@ -894,12 +900,17 @@ mod tests {
         meta
     }
 
+    fn ledger_with_event(sequence: u32) -> LedgerCloseMeta {
+        ledger_with_event_for(sequence, &contract(1))
+    }
+
     /// Records each stored batch as the data tags of its events.
     #[derive(Default)]
     struct RecordingSink(Vec<Vec<u32>>);
 
     impl EventSink for RecordingSink {
         async fn store(&mut self, events: &[RawEvent]) -> Result<StoreOutcome> {
+            assert!(!events.is_empty(), "empty batch should not reach the sink");
             let tags = events
                 .iter()
                 .map(|raw| {
@@ -923,7 +934,7 @@ mod tests {
 
     const PARTITION: &str = "FFFFFF3F--192-255";
 
-    fn write_ledgers(store: &TempStore, prefix: &str, ledgers: &[u32]) {
+    fn write_ledgers_for(store: &TempStore, prefix: &str, ledgers: &[u32], contract_byte: u8) {
         let name = match ledgers {
             [one] => format!("{PARTITION}/{prefix}--{one}.xdr.zst"),
             _ => format!(
@@ -932,11 +943,19 @@ mod tests {
                 ledgers[ledgers.len() - 1]
             ),
         };
+        let contract_id = contract(contract_byte);
         write_metas(
             &store.0,
             &name,
-            ledgers.iter().map(|l| ledger_with_event(*l)).collect(),
+            ledgers
+                .iter()
+                .map(|l| ledger_with_event_for(*l, &contract_id))
+                .collect(),
         );
+    }
+
+    fn write_ledgers(store: &TempStore, prefix: &str, ledgers: &[u32]) {
+        write_ledgers_for(store, prefix, ledgers, 1);
     }
 
     #[tokio::test]
@@ -1413,6 +1432,38 @@ mod tests {
                 BackfillCommand::Help
             );
         }
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_call_sink_for_files_without_watched_events() {
+        let store = TempStore::new("backfill-empty-batches");
+        write_ledgers(&store, "FFFFFF3E", &[193]);
+        write_ledgers_for(&store, "FFFFFF3D", &[194, 195], 2);
+        write_ledgers(&store, "FFFFFF3A", &[196]);
+
+        let mut sink = RecordingSink::default();
+        let summary = backfill_range(
+            &GalexieStore::new(&store.0),
+            193,
+            196,
+            &watched(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0, vec![vec![193], vec![196]]);
+        assert_eq!(
+            summary,
+            Summary {
+                files: 3,
+                failed_files: 0,
+                ledgers: 4,
+                events: 2,
+                stored: 2,
+                decode_errors: 0,
+                file_decode_errors: vec![],
+            }
+        );
     }
 
     #[test]
