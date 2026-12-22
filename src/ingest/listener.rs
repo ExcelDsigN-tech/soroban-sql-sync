@@ -1177,7 +1177,7 @@ mod tests {
         let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         let failures: Vec<&str> = logs
             .lines()
-            .filter(|line| line.contains("Transient Soroban RPC poll failure"))
+            .filter(|line| line.contains("Poll failed; retrying after backoff"))
             .collect();
         assert_eq!(failures.len(), 1, "expected one failure log, got:\n{logs}");
         assert!(failures[0].contains("attempt=1"), "{logs}");
