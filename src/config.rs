@@ -330,7 +330,8 @@ fn parse_cors_origins(list: &str) -> Result<Vec<HeaderValue>> {
             }
             // #233: validate the port explicitly so a non-numeric host:port
             // fails with a clear message instead of an opaque HeaderValue error.
-            if let Some((_, port)) = host.rsplit_once(':') {
+            // A bracketed IPv6 host without a port (`[::1]`) has no port to check.
+            if let Some((_, port)) = host.rsplit_once(':').filter(|_| !host.ends_with(']')) {
                 if port.parse::<u16>().is_err() {
                     bail!(
                         "CORS_ALLOWED_ORIGINS: {origin:?} has an invalid port; \
@@ -678,7 +679,13 @@ mod tests {
 
     #[test]
     fn cors_origins_reject_non_numeric_ports() {
-        assert!(parse_cors_origins("http://localhost:abc").unwrap_err().to_string().contains("port"));
+        assert!(parse_cors_origins("http://localhost:abc")
+            .unwrap_err()
+            .to_string()
+            .contains("port"));
         assert!(parse_cors_origins("http://localhost:5173").is_ok());
+        assert!(parse_cors_origins("http://[::1]").is_ok());
+        assert!(parse_cors_origins("http://[::1]:5173").is_ok());
+        assert!(parse_cors_origins("http://[::1]:abc").is_err());
     }
 }
