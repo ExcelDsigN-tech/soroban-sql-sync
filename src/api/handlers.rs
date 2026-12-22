@@ -182,6 +182,7 @@ struct EventQuery {
 #[derive(Debug, Serialize)]
 struct EventListResponse {
     contract_id: String,
+    /// Total number of matching events across all pages under the active query filters.
     total: i64,
     page: i64,
     page_size: i64,
@@ -1156,6 +1157,16 @@ mod tests {
             let response =
                 get_events_status(test_router(vec![]), &format!("page_size={page_size}")).await;
             assert_eq!(response.status(), StatusCode::OK, "page_size={page_size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn events_route_rejects_negative_page_and_ledger_bounds() {
+        for query in ["page=-1", "from_ledger=-5", "to_ledger=-1"] {
+            let response = get_events_status(test_router(vec![]), query).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            let body = json_body(response).await;
+            assert_eq!(body["code"], "bad_request");
         }
     }
 
