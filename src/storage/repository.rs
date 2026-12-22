@@ -1173,6 +1173,21 @@ mod tests {
 
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn get_event_by_id_uses_event_id_lookup(pool: PgPool) {
+        let event_ids = seed_events(&pool, "CLOOKUP", 500, 2).await;
+        let repo = EventRepository::new(pool);
+        let event = repo
+            .get_event_by_id(&event_ids[0])
+            .await
+            .unwrap()
+            .expect("event exists");
+        assert_eq!(event.event_id.as_deref(), Some(event_ids[0].as_str()));
+        assert_eq!(event.contract_id, "CLOOKUP");
+        assert!(repo.get_event_by_id("missing").await.unwrap().is_none());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
     async fn checkpoint_age_is_the_time_since_the_last_save(pool: PgPool) {
         let repo = EventRepository::new(pool.clone());
         repo.ping().await.unwrap();

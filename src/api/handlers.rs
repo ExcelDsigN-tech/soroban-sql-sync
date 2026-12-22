@@ -26,6 +26,8 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use tower_http::{
     catch_panic::CatchPanicLayer,
     cors::{AllowOrigin, CorsLayer},
@@ -221,6 +223,12 @@ async fn http_metrics_middleware(request: Request<Body>, next: Next) -> Response
     response
 }
 
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
 /// Reports the real state of the database and the listener. Only an unreachable
 /// database is a 503: without the listener, stored events are still served.
 async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthResponse>) {
@@ -246,6 +254,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
                     database: "connected".to_string(),
                     ingestion: ingestion.to_string(),
                     latest_ledger: latest_ledger.and_then(|ledger| u64::try_from(ledger).ok()),
+                    last_refreshed_at: now_rfc3339(),
                 }),
             );
         }
@@ -260,6 +269,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
                     database: "slow".to_string(),
                     ingestion: ingestion_state(running_for, None).to_string(),
                     latest_ledger: None,
+                    last_refreshed_at: now_rfc3339(),
                 }),
             )
         }
@@ -275,6 +285,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
             database: "unavailable".to_string(),
             ingestion: ingestion.to_string(),
             latest_ledger: None,
+            last_refreshed_at: now_rfc3339(),
         }),
     )
 }
@@ -709,6 +720,7 @@ mod tests {
         assert_eq!(body["database"], "connected");
         assert_eq!(body["ingestion"], "running");
         assert_eq!(body["latest_ledger"], 1_001);
+        assert!(body["last_refreshed_at"].is_string());
     }
 
     #[tokio::test]
@@ -792,15 +804,11 @@ mod tests {
         let (router, _running) = health_router(Database::Down, Some(Duration::ZERO));
         let (status, body) = get_health(&router).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "status": "unavailable",
-                "database": "unavailable",
-                "ingestion": "stalled",
-                "latest_ledger": null,
-            })
-        );
+        assert_eq!(body["status"], "unavailable");
+        assert_eq!(body["database"], "unavailable");
+        assert_eq!(body["ingestion"], "stalled");
+        assert_eq!(body["latest_ledger"], serde_json::Value::Null);
+        assert!(body["last_refreshed_at"].is_string());
     }
 
     // #231: a database that does not answer in time is slow, not unreachable;
@@ -810,15 +818,11 @@ mod tests {
         let (router, _running) = health_router(Database::Hanging, Some(Duration::ZERO));
         let (status, body) = get_health(&router).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "status": "degraded",
-                "database": "slow",
-                "ingestion": "running",
-                "latest_ledger": null,
-            })
-        );
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["database"], "slow");
+        assert_eq!(body["ingestion"], "running");
+        assert_eq!(body["latest_ledger"], serde_json::Value::Null);
+        assert!(body["last_refreshed_at"].is_string());
     }
 
     #[tokio::test]

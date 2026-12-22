@@ -290,6 +290,7 @@ Reports the real state of the database and the event listener.
 | `database` | `connected`, or `unavailable` when it does not answer within 2 seconds |
 | `ingestion` | `running`; `stalled` when the listener has not saved a checkpoint for 60 seconds, for example because the RPC is failing; `stopped` when the listener is not running |
 | `latest_ledger` | Highest ledger with stored events, or `null` when there is none or the database is unavailable |
+| `last_refreshed_at` | RFC 3339 timestamp of when the health response was generated |
 
 The response is `503 Service Unavailable` when the database is unavailable and `200 OK` otherwise, because stored events can still be read while ingestion is stalled. To alert on ingestion, check the `ingestion` field.
 
@@ -300,7 +301,8 @@ Example response:
   "status": "ok",
   "database": "connected",
   "ingestion": "running",
-  "latest_ledger": 123456
+  "latest_ledger": 123456,
+  "last_refreshed_at": "2026-01-01T00:00:05Z"
 }
 ```
 
@@ -346,6 +348,8 @@ Example response:
   ]
 }
 ```
+
+`total` is the number of events matching the current filters (including `from_ledger`, `to_ledger`, and `event_type`), not the total across all filters or contracts.
 
 ### `GET /metrics`
 
