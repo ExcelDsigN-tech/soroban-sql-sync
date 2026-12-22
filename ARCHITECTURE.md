@@ -20,13 +20,13 @@ Ingestion runs left to right; reads run from PostgreSQL to the API. The two halv
 
 ## Current state
 
-The pipeline runs end to end: the binary runs migrations, then the listener and the API together. The listener fetches, decodes and stores events, then checkpoints, and the API serves what was stored.
+The pipeline runs end to end: the binary runs migrations, then the listener and the API together. The listener fetches, decodes and stores events, then checkpoints, and the API serves what was stored. Backfill replays older ledgers from Galexie. See [ROADMAP.md](./ROADMAP.md) and the [open issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues) for remaining work.
 
 | Piece | State | Issue that finishes it |
 |---|---|---|
 | Schema and migrations | Done | |
 | RPC listener | Started by `main.rs`; stops cleanly on SIGINT and SIGTERM | |
-| XDR decoder | Called on every batch; newer address types fail to decode | #32 |
+| XDR decoder | Called on every batch; decodes current protocol `ScVal` types, including muxed account, claimable balance and liquidity pool addresses | |
 | Writing events to PostgreSQL | Done, idempotent on the RPC event id | |
 | Checkpointing | Done, in its own `sync_state` table | |
 | REST API | Done | |
@@ -110,20 +110,6 @@ Defined in `migrations/`; documented in [migrations/README.md](./migrations/READ
 - **Store JSON, not columns per event type.** Contracts define their own events, so the schema cannot know their fields. `JSONB` keeps them queryable with plain SQL.
 - **The API depends on a trait, not on sqlx.** This keeps route tests fast and database-free.
 
-## Known problems
-
-All of these have open issues; the ones marked P0 block a working pipeline.
-
-- More than 5 contract IDs makes every poll fail (#33).
-- XDR types come from `soroban-sdk` 22, which cannot decode newer address types (#32, P0).
-- Events older than the RPC's retention window (about 7 days) cannot be indexed (#40).
-
 ## Where to start
 
-Several issues build on each other. Each one's first line says what it depends on.
-
-- **Decoder:** #70 and #71 (under #32), then #17 and #19.
-- **Dashboard (#37):** #72 first, then #73 and #75, then #74.
-- **Backfill (#40):** #76, #77, #78 and #79, in that order.
-- **API and docs:** #39, #45 and #46 are independent.
-- **First contribution:** issues labelled `good first issue` need no knowledge of the ingestion code.
+Check [ROADMAP.md](./ROADMAP.md) for the phases and remaining items, then pick from the [open issues](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues). Issues labelled [`good first issue`](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) need no knowledge of the ingestion code, and [`Stellar Wave`](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues?q=is%3Aissue+is%3Aopen+label%3A%22Stellar+Wave%22) lists the current wave backlog. Each issue's first line says what it depends on. Comment and wait to be assigned before starting; see [CONTRIBUTING.md](./CONTRIBUTING.md).
