@@ -301,6 +301,47 @@ Each cell lists the indexes used, the execution time and the shared buffers touc
 | cold | count, type | single + type, 4.633 ms, 86 | single + type, 4.617 ms, 86 | composite + type, 4.611 ms, 93 |
 | cold | count, range and type | ledger + single, 1.937 ms, 100 | composite, 0.105 ms, 34 | composite, 0.106 ms, 34 |
 
+## Verifying composite index usage
+
+To confirm on a running instance that `idx_contract_events_contract_id_ledger_seq`
+(added in `migrations/20261219000000_events_by_contract_composite.sql`) is present
+and being scanned by PostgreSQL, run:
+
+```sql
+SELECT indexrelname,
+       idx_scan,
+       idx_tup_read,
+       idx_tup_fetch,
+       idx_scan > 0 AS used
+FROM pg_stat_user_indexes
+WHERE relname = 'contract_events'
+ORDER BY idx_scan DESC, indexrelname;
+```
+
+Or run the helper script against your database:
+
+```bash
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/soroban_sql_sync \
+  ./scripts/verify-composite-index.sh
+```
+
+At service startup, `storage::check_composite_index_usage` also queries
+`pg_stat_user_indexes` and logs `idx_scan`, `idx_tup_read`, `idx_tup_fetch`, and
+`used` for `idx_contract_events_contract_id_ledger_seq`. Expect `idx_scan > 0`
+once `/events/{contract_id}` page queries have been served for typical contracts
+(or after five executions on a connection when PostgreSQL switches to the generic
+plan).
+
+## Single-event lookups by `event_id`
+
+`migrations/20261205000000_contract_event_id.sql` creates a unique B-tree index
+`idx_contract_events_event_id` on `contract_events(event_id)`. In PostgreSQL a
+unique B-tree index serves equality lookups (`WHERE event_id = $1`) with an
+`Index Scan using idx_contract_events_event_id` just as efficiently as a
+non-unique B-tree index, while also enforcing idempotent `ON CONFLICT (event_id)
+DO NOTHING` inserts. Adding a second non-unique index on `event_id` would
+duplicate storage and write overhead with no read benefit.
+
 ## Index usage
 
 `pg_stat_user_indexes` after `pg_stat_reset()` and 300 requests to the running

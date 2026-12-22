@@ -9,6 +9,66 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Name of the composite index created in
+/// `migrations/20261219000000_events_by_contract_composite.sql` for hot
+/// contract event page queries (`WHERE contract_id = $1 ORDER BY ledger_seq DESC, id DESC`).
+pub const COMPOSITE_INDEX_NAME: &str = "idx_contract_events_contract_id_ledger_seq";
+
+/// Scan statistics for a PostgreSQL index from `pg_stat_user_indexes`.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct IndexUsageStats {
+    pub indexrelname: String,
+    pub idx_scan: i64,
+    pub idx_tup_read: i64,
+    pub idx_tup_fetch: i64,
+}
+
+/// Queries `pg_stat_user_indexes` for the composite index
+/// `idx_contract_events_contract_id_ledger_seq` on `contract_events`
+/// (`migrations/20261219000000_events_by_contract_composite.sql`).
+pub async fn composite_index_usage_stats(pool: &PgPool) -> Result<Option<IndexUsageStats>> {
+    let stats = sqlx::query_as::<_, IndexUsageStats>(
+        r#"SELECT indexrelname::text AS indexrelname,
+                  idx_scan,
+                  idx_tup_read,
+                  idx_tup_fetch
+           FROM pg_stat_user_indexes
+           WHERE relname = 'contract_events'
+             AND indexrelname = $1"#,
+    )
+    .bind(COMPOSITE_INDEX_NAME)
+    .fetch_optional(pool)
+    .await?;
+    Ok(stats)
+}
+
+/// Checks whether PostgreSQL has recorded at least one scan of the composite
+/// index `idx_contract_events_contract_id_ledger_seq` and logs the current
+/// `pg_stat_user_indexes` counters.
+pub async fn check_composite_index_usage(pool: &PgPool) -> Result<bool> {
+    match composite_index_usage_stats(pool).await? {
+        Some(stats) => {
+            let used = stats.idx_scan > 0;
+            tracing::info!(
+                index = %stats.indexrelname,
+                idx_scan = stats.idx_scan,
+                idx_tup_read = stats.idx_tup_read,
+                idx_tup_fetch = stats.idx_tup_fetch,
+                used,
+                "composite index usage status"
+            );
+            Ok(used)
+        }
+        None => {
+            tracing::warn!(
+                index = COMPOSITE_INDEX_NAME,
+                "composite index not found in pg_stat_user_indexes"
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// PostgreSQL canceled a statement because the configured query timeout expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryTimeoutError;
@@ -218,6 +278,32 @@ impl EventRepository {
             .fetch_one(&self.pool)
             .await?;
         Ok(row)
+    }
+
+    /// Looks up a single event by its unique RPC `event_id`.
+    ///
+    /// Served directly by the unique B-tree index `idx_contract_events_event_id`
+    /// created in `migrations/20261205000000_contract_event_id.sql` (the same
+    /// index that enforces `ON CONFLICT (event_id) DO NOTHING` in
+    /// [`Self::store_batch`]).
+    #[cfg(test)]
+    pub async fn get_event_by_id(&self, event_id: &str) -> Result<Option<ContractEvent>> {
+        let event = sqlx::query_as::<_, ContractEvent>(
+            r#"SELECT e.id, e.event_id, e.ledger_seq, e.tx_hash, e.contract_id, e.event_type,
+                      e.topics, e.data,
+                      CASE
+                          WHEN l.hash IS NULL OR l.hash NOT LIKE 'ledger-%' THEN l.timestamp
+                          ELSE NULL
+                      END AS ledger_closed_at,
+                      e.created_at
+               FROM contract_events e
+               LEFT JOIN ledgers l ON l.sequence = e.ledger_seq
+               WHERE e.event_id = $1"#,
+        )
+        .bind(event_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(event)
     }
 
     /// Checks that the database answers.
@@ -1193,5 +1279,213 @@ mod tests {
             mapped.downcast_ref::<QueryTimeoutError>().is_some(),
             "expected QueryTimeoutError, got {mapped:?}"
         );
+    }
+
+    async fn flush_pg_stats(pool: &PgPool) {
+        // PostgreSQL 15+ exposes `pg_stat_force_next_flush()` so backend stats
+        // become immediately visible in `pg_stat_user_indexes`. Ignore errors
+        // on older PostgreSQL versions where the stats collector updates
+        // asynchronously.
+        let _ = sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(pool)
+            .await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn composite_index_is_preferred_and_tracked_in_pg_stat_user_indexes(pool: PgPool) {
+        // Seed enough events across multiple contracts so the planner has
+        // realistic selectivity and chooses the composite index over a seq scan.
+        let mut ledgers = Vec::with_capacity(400);
+        for seq in 10_000..10_400_i64 {
+            ledgers.push(seq);
+        }
+        sqlx::query(
+            "INSERT INTO ledgers (sequence, timestamp)
+             SELECT seq, TIMESTAMPTZ '2026-01-01T00:00:00Z' + (seq - 10000) * INTERVAL '5 seconds'
+             FROM UNNEST($1::bigint[]) AS seq",
+        )
+        .bind(&ledgers)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO contract_events
+                 (event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data)
+             SELECT lpad(n::text, 19, '0') || '-0000000000',
+                    10000 + (n % 400),
+                    'tx-' || n,
+                    'CIDX' || lpad((n % 20)::text, 2, '0'),
+                    'transfer',
+                    '[\"transfer\"]',
+                    jsonb_build_object('n', n)
+             FROM generate_series(1, 2000) AS n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("ANALYZE contract_events, ledgers")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let target_contract = "CIDX07";
+        let plan_lines: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (FORMAT TEXT)
+             SELECT e.id, e.event_id, e.ledger_seq, e.tx_hash, e.contract_id, e.event_type,
+                    e.topics, e.data, l.timestamp AS ledger_closed_at, e.created_at
+             FROM contract_events e
+             LEFT JOIN ledgers l ON l.sequence = e.ledger_seq
+             WHERE e.contract_id = $1
+             ORDER BY e.ledger_seq DESC, e.id DESC
+             LIMIT 10 OFFSET 0",
+        )
+        .bind(target_contract)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let plan = plan_lines.join("\n");
+        assert!(
+            plan.contains(COMPOSITE_INDEX_NAME),
+            "expected planner to use {COMPOSITE_INDEX_NAME}, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("Sort Key:"),
+            "expected composite index scan without in-memory sort, got:\n{plan}"
+        );
+
+        let repo = EventRepository::new(pool.clone());
+        let (total, page) = repo
+            .events_page_by_contract_filtered(
+                target_contract,
+                &EventFilters {
+                    limit: 10,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 100);
+        assert_eq!(page.len(), 10);
+
+        let mut used = false;
+        for _ in 0..20 {
+            flush_pg_stats(&pool).await;
+            if check_composite_index_usage(&pool).await.unwrap() {
+                used = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            used,
+            "expected pg_stat_user_indexes to report idx_scan > 0 for {COMPOSITE_INDEX_NAME}"
+        );
+
+        let stats = composite_index_usage_stats(&pool)
+            .await
+            .unwrap()
+            .expect("composite index stats row must exist");
+        assert_eq!(stats.indexrelname, COMPOSITE_INDEX_NAME);
+        assert!(stats.idx_scan >= 1, "{stats:?}");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn event_id_unique_index_exists_and_serves_single_event_lookups(pool: PgPool) {
+        // Confirm the unique index from migration 20261205000000_contract_event_id.sql
+        // exists in pg_indexes on `contract_events(event_id)`.
+        let index_def: Option<String> = sqlx::query_scalar(
+            "SELECT indexdef
+             FROM pg_indexes
+             WHERE schemaname = 'public'
+               AND tablename = 'contract_events'
+               AND indexname = 'idx_contract_events_event_id'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let index_def = index_def.expect("idx_contract_events_event_id must exist in pg_indexes");
+        assert!(
+            index_def.contains("UNIQUE INDEX") && index_def.contains("(event_id)"),
+            "unexpected index definition: {index_def}"
+        );
+
+        // Seed enough events and ANALYZE so the planner prefers an index scan.
+        sqlx::query(
+            "INSERT INTO ledgers (sequence, timestamp)
+             SELECT seq, TIMESTAMPTZ '2026-01-01T00:00:00Z' + seq * INTERVAL '5 seconds'
+             FROM generate_series(1, 500) AS seq",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO contract_events
+                 (event_id, ledger_seq, tx_hash, contract_id, event_type, topics, data)
+             SELECT lpad(n::text, 19, '0') || '-0000000000',
+                    ((n - 1) % 500) + 1,
+                    'tx-' || n,
+                    'CEVENTID',
+                    'transfer',
+                    '[\"transfer\"]',
+                    jsonb_build_object('amount', n)
+             FROM generate_series(1, 1000) AS n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE contract_events, ledgers")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let target_event_id = "0000000000000000420-0000000000";
+
+        // Confirm EXPLAIN ANALYZE uses `idx_contract_events_event_id`.
+        let plan_lines: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (ANALYZE, FORMAT TEXT)
+             SELECT e.id, e.event_id, e.ledger_seq, e.tx_hash, e.contract_id, e.event_type,
+                    e.topics, e.data,
+                    CASE
+                        WHEN l.hash IS NULL OR l.hash NOT LIKE 'ledger-%' THEN l.timestamp
+                        ELSE NULL
+                    END AS ledger_closed_at,
+                    e.created_at
+             FROM contract_events e
+             LEFT JOIN ledgers l ON l.sequence = e.ledger_seq
+             WHERE e.event_id = $1",
+        )
+        .bind(target_event_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let plan = plan_lines.join("\n");
+        assert!(
+            plan.contains("idx_contract_events_event_id"),
+            "expected EXPLAIN ANALYZE to use idx_contract_events_event_id, got:\n{plan}"
+        );
+
+        let repo = EventRepository::new(pool);
+        let found = repo
+            .get_event_by_id(target_event_id)
+            .await
+            .unwrap()
+            .expect("target event must be found by event_id");
+        assert_eq!(found.event_id.as_deref(), Some(target_event_id));
+        assert_eq!(found.contract_id, "CEVENTID");
+        assert_eq!(found.tx_hash, "tx-420");
+        assert_eq!(found.event_type.as_deref(), Some("transfer"));
+        assert_eq!(found.data, Some(serde_json::json!({ "amount": 420 })));
+        assert!(found.ledger_closed_at.is_some());
+
+        let missing = repo
+            .get_event_by_id("9999999999999999999-0000000000")
+            .await
+            .unwrap();
+        assert!(missing.is_none());
     }
 }
