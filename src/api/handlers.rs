@@ -249,7 +249,19 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
             );
         }
         Ok(Err(error)) => error,
-        Err(_) => anyhow::anyhow!("no answer within {HEALTH_DB_TIMEOUT:?}"),
+        // #231: a timeout or transient ping failure is not an unreachable
+        // database. Stored events are still served, so report degraded 200.
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(HealthResponse {
+                    status: "degraded".to_string(),
+                    database: "slow".to_string(),
+                    ingestion: ingestion_state(running_for, None).to_string(),
+                    latest_ledger: None,
+                }),
+            )
+        }
     };
 
     tracing::error!("health check: database unavailable: {error:#}");
@@ -775,21 +787,37 @@ mod tests {
 
     // Paused time skips the timeout instead of waiting for it.
     #[tokio::test(start_paused = true)]
-    async fn health_returns_503_when_the_database_is_down_or_does_not_answer() {
-        for database in [Database::Down, Database::Hanging] {
-            let (router, _running) = health_router(database, Some(Duration::ZERO));
-            let (status, body) = get_health(&router).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                body,
-                serde_json::json!({
-                    "status": "unavailable",
-                    "database": "unavailable",
-                    "ingestion": "stalled",
-                    "latest_ledger": null,
-                })
-            );
-        }
+    async fn health_returns_503_when_the_database_is_down() {
+        let (router, _running) = health_router(Database::Down, Some(Duration::ZERO));
+        let (status, body) = get_health(&router).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": "unavailable",
+                "database": "unavailable",
+                "ingestion": "stalled",
+                "latest_ledger": null,
+            })
+        );
+    }
+
+    // #231: a database that does not answer in time is slow, not unreachable;
+    // stored events can still be served, so this is a degraded 200.
+    #[tokio::test(start_paused = true)]
+    async fn health_is_degraded_when_the_database_does_not_answer_in_time() {
+        let (router, _running) = health_router(Database::Hanging, Some(Duration::ZERO));
+        let (status, body) = get_health(&router).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": "degraded",
+                "database": "slow",
+                "ingestion": "running",
+                "latest_ledger": null,
+            })
+        );
     }
 
     #[tokio::test]

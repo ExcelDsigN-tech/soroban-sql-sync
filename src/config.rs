@@ -328,6 +328,17 @@ fn parse_cors_origins(list: &str) -> Result<Vec<HeaderValue>> {
                      without a path, trailing slash or wildcard, e.g. http://localhost:5173"
                 );
             }
+            // #233: validate the port explicitly so a non-numeric host:port
+            // fails with a clear message instead of an opaque HeaderValue error.
+            // A bracketed IPv6 host without a port (`[::1]`) has no port to check.
+            if let Some((_, port)) = host.rsplit_once(':').filter(|_| !host.ends_with(']')) {
+                if port.parse::<u16>().is_err() {
+                    bail!(
+                        "CORS_ALLOWED_ORIGINS: {origin:?} has an invalid port; \
+                         expected a number between 1 and 65535"
+                    );
+                }
+            }
             HeaderValue::from_str(&origin)
                 .with_context(|| format!("CORS_ALLOWED_ORIGINS: {origin:?} is not valid"))
         })
@@ -664,5 +675,17 @@ mod tests {
             let err = Config::from_lookup(lookup(&pairs)).unwrap_err().to_string();
             assert!(err.contains("DATABASE_MAX_CONNECTIONS"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn cors_origins_reject_non_numeric_ports() {
+        assert!(parse_cors_origins("http://localhost:abc")
+            .unwrap_err()
+            .to_string()
+            .contains("port"));
+        assert!(parse_cors_origins("http://localhost:5173").is_ok());
+        assert!(parse_cors_origins("http://[::1]").is_ok());
+        assert!(parse_cors_origins("http://[::1]:5173").is_ok());
+        assert!(parse_cors_origins("http://[::1]:abc").is_err());
     }
 }
