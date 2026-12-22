@@ -30,6 +30,7 @@ Goal: index live events from a Soroban RPC endpoint into PostgreSQL.
 - [ ] Re-decode stored `decode_error` rows ([#160](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/160))
 - [ ] Support more than 5 contract IDs per listener ([#33](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/33))
 - [ ] Test that a failed batch write leaves the checkpoint unchanged ([#127](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/127))
+- [ ] Classify poll failures as RPC or storage and back off per source ([#267](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/267))
 - [x] Log each ingested event at debug level without its payload ([#133](https://github.com/ExcelDsigN-tech/soroban-sql-sync/issues/133))
 
 ## Phase 3: Access (in progress)
