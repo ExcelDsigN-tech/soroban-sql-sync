@@ -36,6 +36,36 @@ SAMPLE_REQUESTS="${SAMPLE_REQUESTS:-50}"
 BATCH_SIZE="${BATCH_SIZE:-500}"
 LEDGER_START="${LEDGER_START:-3900000000}"
 
+# ── preflight: required tools and tunables ───────────────────────────────────
+
+command -v psql >/dev/null || {
+    echo "ERROR: psql is required on PATH." >&2
+    exit 1
+}
+command -v curl >/dev/null || {
+    echo "ERROR: curl is required on PATH." >&2
+    exit 1
+}
+
+for numeric_var in EVENTS_PER_CONTRACT SAMPLE_REQUESTS BATCH_SIZE LEDGER_START; do
+    value="${!numeric_var}"
+    if ! [[ "$value" =~ ^[0-9]+$ ]] || [ "$value" -le 0 ]; then
+        echo "ERROR: ${numeric_var} must be a positive integer (got ${value})." >&2
+        exit 1
+    fi
+done
+read -r -a validate_tiers <<< "${CONTRACT_COUNTS}"
+[ "${#validate_tiers[@]}" -gt 0 ] || {
+    echo "ERROR: CONTRACT_COUNTS must contain at least one positive integer." >&2
+    exit 1
+}
+for tier in "${validate_tiers[@]}"; do
+    if ! [[ "$tier" =~ ^[0-9]+$ ]] || [ "$tier" -le 0 ]; then
+        echo "ERROR: CONTRACT_COUNTS contains invalid tier '${tier}'." >&2
+        exit 1
+    fi
+done
+
 # Contract IDs are deterministic so the script can be re-run cleanly.
 contract_id() {
     # Pad to a 56-char uppercase alphanumeric string resembling a Stellar contract ID.
@@ -57,6 +87,10 @@ cleanup_load_test() {
                SELECT 1 FROM contract_events e WHERE e.ledger_seq = l.sequence
            );" 2>&1
 }
+
+# Best-effort cleanup on every exit; it must not replace the load test's real
+# exit status. Successful tiers also clean explicitly between tiers.
+trap 'cleanup_load_test >/dev/null 2>&1 || true' EXIT
 
 # ── seed ─────────────────────────────────────────────────────────────────────
 

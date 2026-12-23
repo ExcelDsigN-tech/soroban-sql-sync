@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `/health` `last_refreshed_at` is now the time of the last ingestion checkpoint, or `null` when none is available, instead of the time the response was generated. The dashboard shows "Unavailable" in that case. `GET /events` timeouts say whether the count or the page query was slow, and `CORS_ALLOWED_ORIGINS` names embedded credentials in its error. `./scripts/ci-local.sh load-test` runs the load test when `DATABASE_URL` is set (#250, #256, #257, #248).
 - The release profile is tuned for a server (`opt-level = 3`, unwinding panics), and a panic in a request handler returns a 500 instead of stopping the process (#35).
 - The sample event emitter is its own workspace crate, `contracts/event-emitter`, and the indexer no longer depends on `soroban-sdk` (#67, #69).
 - Update serde, chrono and the GitHub Actions dependency group (#82, #84, #85).

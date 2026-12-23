@@ -321,6 +321,12 @@ fn parse_cors_origins(list: &str) -> Result<Vec<HeaderValue>> {
                 .strip_prefix("https://")
                 .or_else(|| origin.strip_prefix("http://"))
                 .unwrap_or_default();
+            if host.contains('@') {
+                bail!(
+                    "CORS_ALLOWED_ORIGINS: {origin:?} contains credentials; credentials are not allowed; \
+                     use scheme://host[:port], e.g. http://localhost:5173"
+                );
+            }
             if host.is_empty() || host.contains(|c: char| c.is_whitespace() || "/?#@*".contains(c))
             {
                 bail!(
@@ -619,6 +625,19 @@ mod tests {
         ] {
             let err = parse_cors_origins(bad).unwrap_err().to_string();
             assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn cors_origins_reject_embedded_credentials() {
+        for bad in [
+            "http://user:pass@localhost:5173",
+            "https://user@example.com",
+        ] {
+            let err = parse_cors_origins(bad).unwrap_err().to_string();
+            assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad}: {err}");
+            assert!(err.contains("credentials"), "{bad}: {err}");
+            assert!(err.contains("scheme://host[:port]"), "{bad}: {err}");
         }
     }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the ci.yml checks locally, area by area.
 # Usage: ./scripts/ci-local.sh <area...>
-# Areas: check fmt clippy test contract dashboard migrate docker
+# Areas: check fmt clippy test contract dashboard migrate load-test docker
 #   all   check fmt clippy test contract dashboard, across the whole workspace
 #         (database tests run only if DATABASE_URL is set)
 #   full  all + migrate (needs PostgreSQL and sqlx-cli)
@@ -74,6 +74,22 @@ run_migrate() {
   step migrate "sqlx migrate run"; sqlx migrate run
 }
 
+run_load_test() {
+  cd "$ROOT"
+  if [ -z "${DATABASE_URL:-}" ]; then
+    echo "SKIP: load-test requires DATABASE_URL (PostgreSQL); set it to run the load test."
+    return 0
+  fi
+  if [ -z "${API_URL:-}" ]; then
+    echo "FAIL: load-test requires API_URL when DATABASE_URL is configured."
+    return 1
+  fi
+  command -v psql >/dev/null || { echo "psql not found. Install PostgreSQL client tools."; return 1; }
+  command -v curl >/dev/null || { echo "curl not found."; return 1; }
+  step load-test "DATABASE_URL configured; running scripts/load-test.sh"
+  ./scripts/load-test.sh
+}
+
 run_docker() {
   cd "$ROOT"
   command -v docker >/dev/null || { echo "docker not found."; exit 1; }
@@ -93,6 +109,7 @@ for arg in "$@"; do
     all)  for a in check fmt clippy test contract dashboard; do area "$a" "run_$a"; done ;;
     full) for a in check fmt clippy test contract dashboard migrate; do area "$a" "run_$a"; done ;;
     check|fmt|clippy|test|contract|dashboard|migrate|docker|fix) area "$arg" "run_$arg" ;;
+    load-test) area "$arg" run_load_test ;;
     *) echo "Unknown area: $arg"; exit 2 ;;
   esac
 done

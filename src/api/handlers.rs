@@ -223,10 +223,14 @@ async fn http_metrics_middleware(request: Request<Body>, next: Next) -> Response
     response
 }
 
-fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+/// The last successful ingestion checkpoint, inferred from its database age.
+/// A ledger number is not a timestamp and is not used here.
+fn last_refreshed_at(checkpoint_age: Option<Duration>) -> Option<String> {
+    checkpoint_age.map(|age| {
+        (OffsetDateTime::now_utc() - age)
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+    })
 }
 
 /// Reports the real state of the database and the listener. Only an unreachable
@@ -254,7 +258,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
                     database: "connected".to_string(),
                     ingestion: ingestion.to_string(),
                     latest_ledger: latest_ledger.and_then(|ledger| u64::try_from(ledger).ok()),
-                    last_refreshed_at: now_rfc3339(),
+                    last_refreshed_at: last_refreshed_at(checkpoint_age),
                 }),
             );
         }
@@ -269,7 +273,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
                     database: "slow".to_string(),
                     ingestion: ingestion_state(running_for, None).to_string(),
                     latest_ledger: None,
-                    last_refreshed_at: now_rfc3339(),
+                    last_refreshed_at: None,
                 }),
             )
         }
@@ -285,7 +289,7 @@ async fn health(State(state): State<ApiState>) -> (StatusCode, Json<HealthRespon
             database: "unavailable".to_string(),
             ingestion: ingestion.to_string(),
             latest_ledger: None,
-            last_refreshed_at: now_rfc3339(),
+            last_refreshed_at: None,
         }),
     )
 }
@@ -808,7 +812,7 @@ mod tests {
         assert_eq!(body["database"], "unavailable");
         assert_eq!(body["ingestion"], "stalled");
         assert_eq!(body["latest_ledger"], serde_json::Value::Null);
-        assert!(body["last_refreshed_at"].is_string());
+        assert_eq!(body["last_refreshed_at"], serde_json::Value::Null);
     }
 
     // #231: a database that does not answer in time is slow, not unreachable;
@@ -822,7 +826,15 @@ mod tests {
         assert_eq!(body["database"], "slow");
         assert_eq!(body["ingestion"], "running");
         assert_eq!(body["latest_ledger"], serde_json::Value::Null);
-        assert!(body["last_refreshed_at"].is_string());
+        assert_eq!(body["last_refreshed_at"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn health_returns_null_refresh_timestamp_before_first_checkpoint() {
+        let (router, _running) = health_router(Database::Up, None);
+        let (status, body) = get_health(&router).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["last_refreshed_at"], serde_json::Value::Null);
     }
 
     #[tokio::test]
@@ -1015,12 +1027,15 @@ mod tests {
     async fn assert_timed_out_in_phase(response: Response, phase: &str) {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key("x-correlation-id"));
+        let message = if phase == "count" {
+            "The count query took too long; narrow the filters or reduce the matching dataset"
+        } else {
+            "The page query took too long; reduce the page size or narrow the filters"
+        };
         assert_eq!(
             json_body(response).await,
             serde_json::json!({
-                "error": format!(
-                    "The {phase} query took too long; narrow the filters or reduce page_size and try again"
-                ),
+                "error": message,
                 "code": "timeout",
             })
         );

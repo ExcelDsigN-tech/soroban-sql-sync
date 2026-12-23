@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { EventsTable, formatData, pageCount } from './EventsTable';
+import { EventsTable, formatData, formatLastRefreshedAt, pageCount } from './EventsTable';
 
 const A = `C${'A'.repeat(55)}`;
 const B = `C${'B'.repeat(55)}`;
@@ -31,6 +31,23 @@ afterEach(() => {
 });
 
 describe('EventsTable (#109)', () => {
+  it('shows and updates the last-refreshed timestamp, with a missing-value fallback', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const { rerender } = render(
+      <EventsTable contracts={[]} lastRefreshedAt={null} />,
+    );
+    expect(screen.getByText(/Last refreshed:/)).toHaveTextContent('Unavailable');
+
+    rerender(
+      <EventsTable
+        contracts={[]}
+        lastRefreshedAt="2026-12-22T19:31:08Z"
+      />,
+    );
+    expect(screen.getByText(/Last refreshed:/)).not.toHaveTextContent('Unavailable');
+  });
+
   it('waits for a contract when none is configured, without calling the API', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -218,5 +235,10 @@ describe('helpers', () => {
     expect(formatData(null)).toBe('');
     expect(formatData('<b>x</b>')).toBe('<b>x</b>');
     expect(formatData({ a: [1, 2] })).toBe('{"a":[1,2]}');
+  });
+  it('formats a refresh timestamp and provides a fallback', () => {
+    expect(formatLastRefreshedAt('2026-12-22T19:31:08Z')).not.toBe('Unavailable');
+    expect(formatLastRefreshedAt(null)).toBe('Unavailable');
+    expect(formatLastRefreshedAt('not-a-timestamp')).toBe('Unavailable');
   });
 });

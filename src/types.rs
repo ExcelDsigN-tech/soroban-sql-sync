@@ -29,6 +29,7 @@ pub struct HealthResponse {
     pub database: String,
     pub ingestion: String,
     pub latest_ledger: Option<u64>,
-    /// RFC 3339 timestamp of when this health response was generated.
-    pub last_refreshed_at: String,
+    /// RFC 3339 UTC timestamp of the last successful ingestion checkpoint.
+    /// Null until an ingestion checkpoint is available.
+    pub last_refreshed_at: Option<String>,
 }

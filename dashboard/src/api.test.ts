@@ -36,6 +36,7 @@ describe('fetchHealth', () => {
       database: 'connected',
       ingestion: 'idle',
       latest_ledger: 51234,
+      last_refreshed_at: null,
     });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -44,6 +45,7 @@ describe('fetchHealth', () => {
       database: 'connected',
       ingestion: 'idle',
       latest_ledger: 51234,
+      last_refreshed_at: null,
     });
     expect(fetchMock).toHaveBeenCalledWith('http://localhost:3000/health', expect.any(Object));
   });
@@ -53,10 +55,26 @@ describe('fetchHealth', () => {
     await expect(fetchHealth()).resolves.toMatchObject({ latest_ledger: null });
   });
 
+  it('preserves a valid last-refreshed timestamp', async () => {
+    vi.stubGlobal(
+      'fetch',
+      respond(200, {
+        status: 'ok',
+        database: 'connected',
+        ingestion: 'idle',
+        latest_ledger: 51234,
+        last_refreshed_at: '2026-12-22T19:31:08Z',
+      }),
+    );
+    await expect(fetchHealth()).resolves.toMatchObject({
+      last_refreshed_at: '2026-12-22T19:31:08Z',
+    });
+  });
+
   it('returns the health body of a 503 when the database is unavailable', async () => {
     const body = { status: 'unavailable', database: 'unavailable', ingestion: 'stalled', latest_ledger: null };
     vi.stubGlobal('fetch', respond(503, body));
-    await expect(fetchHealth()).resolves.toEqual(body);
+    await expect(fetchHealth()).resolves.toEqual({ ...body, last_refreshed_at: null });
   });
 
   it('surfaces the API error message', async () => {
