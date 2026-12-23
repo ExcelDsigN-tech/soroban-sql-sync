@@ -162,7 +162,7 @@ jobs:
         uses: stellar/stellar-cli@91ab0ef30cfe5c01264433970f496d54fac70b7a # v30.1.0
         # The action reads the CLI version from the ref; pinned to a SHA it needs it spelled out.
         with:
-          version: v30.0.1
+          version: v30.1.0
       - name: Build the sample contract as a Soroban contract
         run: stellar contract build --package event-emitter
 
