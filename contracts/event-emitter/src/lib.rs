@@ -247,4 +247,27 @@ mod tests {
         assert_eq!(payload.expires_at_ledger, 1_234_567);
         check_fixture(&env, "approve");
     }
+
+    #[test]
+    fn event_schema_fixtures_are_present() {
+        // Small contract-side smoke test: the decoder/indexer relies on these
+        // committed XDR fixtures staying in sync with the emitter contract.
+        let fixtures = ["transfer", "mint", "swap", "approve"];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/event-schema");
+
+        for name in fixtures {
+            let path = dir.join(name).with_extension("b64");
+            let contents = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("missing fixture {}: {err}", path.display()));
+            let trimmed = contents.trim();
+            assert!(!trimmed.is_empty(), "fixture {} is empty", path.display());
+            assert!(
+                trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='),
+                "fixture {} is not base64 text",
+                path.display()
+            );
+        }
+    }
 }
