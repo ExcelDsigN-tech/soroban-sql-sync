@@ -36,6 +36,8 @@ SAMPLE_REQUESTS="${SAMPLE_REQUESTS:-50}"
 BATCH_SIZE="${BATCH_SIZE:-500}"
 LEDGER_START="${LEDGER_START:-3900000000}"
 
+# ── preflight: required tools and tunables ───────────────────────────────────
+
 command -v psql >/dev/null || {
     echo "ERROR: psql is required on PATH." >&2
     exit 1

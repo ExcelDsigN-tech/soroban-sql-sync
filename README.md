@@ -290,7 +290,7 @@ Reports the real state of the database and the event listener.
 | `database` | `connected`, or `unavailable` when it does not answer within 2 seconds |
 | `ingestion` | `running`; `stalled` when the listener has not saved a checkpoint for 60 seconds, for example because the RPC is failing; `stopped` when the listener is not running |
 | `latest_ledger` | Highest ledger with stored events, or `null` when there is none or the database is unavailable |
-| `last_refreshed_at` | RFC 3339 timestamp of when the health response was generated |
+| `last_refreshed_at` | RFC 3339 UTC time of the last ingestion checkpoint, or `null` before the first checkpoint and when the database is slow or unavailable |
 
 The response is `503 Service Unavailable` when the database is unavailable and `200 OK` otherwise, because stored events can still be read while ingestion is stalled. To alert on ingestion, check the `ingestion` field.
 
