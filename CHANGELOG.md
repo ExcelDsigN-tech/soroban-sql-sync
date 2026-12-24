@@ -26,9 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A database test checks that looking up an event by its RPC id uses the unique `idx_contract_events_event_id` index (#263).
 - The dashboard shows when health was last refreshed, using `last_refreshed_at` from `/health` when present and otherwise the time of the last check (#263).
 - `scripts/verify-composite-index.sh` and a startup check report whether the composite `contract_events` index is used (#260).
+- Backfill logs decode errors per Galexie file and reports `failed_files` and `files_with_decode_errors` in its final summary (#260).
 - Config tests check that invalid environment variables are named in the error message (#272).
 - `.env.example` lists `GALEXIE_DIR`, the last variable read in `src/config.rs` that was missing (#275).
-- Backfill logs decode errors per Galexie file and reports `failed_files` and `files_with_decode_errors` in its final summary (#260).
 
 ### Changed
 
@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /events` timeouts say whether the count or the page query ran out of time, and PostgreSQL cancels the query when the deadline passes (#238, #239).
 - Backfill picks up Galexie files added during a run, and skips corrupted files with a warning instead of stopping (#239, #260).
 - Backfill no longer calls the database for Galexie files that have no watched events (#270).
+- CI installs stellar-cli 30.1.0 (#274).
 
 ### Fixed
 
@@ -60,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The poll failure message no longer assumes the RPC is the source, and `CORS_ALLOWED_ORIGINS` rejects origins with a non-numeric port (#259).
 - `GET /health` answers 200 with `status: "degraded"` on a transient database timeout, and 503 for other database errors (#259, #262).
 - `total` in `GET /events` is documented as the count matching the active filters (#262, #263).
+- `ARCHITECTURE.md` no longer lists closed issues as known problems or as places to start, and points to `ROADMAP.md` and open issues instead (#270).
 
 ## [0.1.0] - 2026-12-15
 
