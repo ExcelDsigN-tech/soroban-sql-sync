@@ -32,6 +32,7 @@ Closes #
 **General**
 
 - [ ] I was assigned to the linked issue before starting
+- [ ] Rebased on the latest `main`; no merge conflicts
 - [ ] Ran `./scripts/ci-local.sh all` and it passes
 - [ ] Tests added or updated for the change
 - [ ] No skipped tests, removed assertions or raised limits
