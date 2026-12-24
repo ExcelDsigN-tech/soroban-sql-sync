@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A database test checks that looking up an event by its RPC id uses the unique `idx_contract_events_event_id` index (#263).
 - The dashboard shows when health was last refreshed, using `last_refreshed_at` from `/health` when present and otherwise the time of the last check (#263).
 - `scripts/verify-composite-index.sh` and a startup check report whether the composite `contract_events` index is used (#260).
+- Config tests check that invalid environment variables are named in the error message (#272).
+- `.env.example` lists `GALEXIE_DIR`, the last variable read in `src/config.rs` that was missing (#275).
 - Backfill logs decode errors per Galexie file and reports `failed_files` and `files_with_decode_errors` in its final summary (#260).
 
 ### Changed
@@ -40,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The backfill config no longer needs `SOROBAN_RPC_URL`, and the RPC URL is redacted from `Debug` output and logs (#224).
 - `GET /events` timeouts say whether the count or the page query ran out of time, and PostgreSQL cancels the query when the deadline passes (#238, #239).
 - Backfill picks up Galexie files added during a run, and skips corrupted files with a warning instead of stopping (#239, #260).
+- Backfill no longer calls the database for Galexie files that have no watched events (#270).
 
 ### Fixed
 
