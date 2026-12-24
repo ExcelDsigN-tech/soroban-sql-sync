@@ -74,6 +74,19 @@ git commit -m "docs: update README setup instructions"
 git push origin feature/YourFeatureName
 ```
 
+### Before you open the PR
+
+Run these on your branch. Fork CI only starts after a maintainer approves it, so a failure you don't catch here can cost a day.
+
+```bash
+git remote add upstream https://github.com/ExcelDsigN-tech/soroban-sql-sync.git   # once
+git fetch upstream && git rebase upstream/main   # no merge conflicts
+./scripts/ci-local.sh fix                         # cargo fmt and clippy --fix
+./scripts/ci-local.sh all                         # must end with every area PASS
+```
+
+If you changed `dashboard/`, `ci-local.sh all` covers its typecheck and tests too.
+
 ### Step 6: Open a Pull Request
 
 1. Navigate to the original repository on GitHub
@@ -116,6 +129,7 @@ Output of `cargo test` (or a screenshot)
 
 Our maintainers will review your PR:
 - We may request changes or ask clarifying questions
+- A PR that fails formatting, clippy or tests, or has merge conflicts, is sent back to you to fix. Maintainers only fix these themselves when the issue's due date is close
 - Please respond promptly to feedback
 - Approval requires at least one maintainer sign-off
 - After approval, we'll merge your PR and credit your contribution
