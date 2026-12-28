@@ -19,6 +19,66 @@ const DEFAULT_BASE_BACKOFF_MS: u64 = 1_000;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 30_000;
 const DEFAULT_BATCH_LIMIT: usize = 100;
 
+/// Classifies a `poll_once` failure by whether it originated from the Soroban
+/// RPC or from PostgreSQL storage so `run` can log and back off per source.
+#[derive(Debug)]
+pub enum PollError {
+    Rpc(anyhow::Error),
+    Storage(anyhow::Error),
+}
+
+impl PollError {
+    pub fn source_name(&self) -> &'static str {
+        match self {
+            Self::Rpc(_) => "RPC",
+            Self::Storage(_) => "storage",
+        }
+    }
+}
+
+impl std::fmt::Display for PollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rpc(err) => write!(f, "RPC error: {err:#}"),
+            Self::Storage(err) => write!(f, "storage error: {err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for PollError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rpc(err) | Self::Storage(err) => Some(err.as_ref()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FailureCounters {
+    rpc: u32,
+    storage: u32,
+}
+
+impl FailureCounters {
+    fn reset(&mut self) {
+        self.rpc = 0;
+        self.storage = 0;
+    }
+
+    fn record(&mut self, err: &PollError) -> u32 {
+        match err {
+            PollError::Rpc(_) => {
+                self.rpc = self.rpc.saturating_add(1);
+                self.rpc
+            }
+            PollError::Storage(_) => {
+                self.storage = self.storage.saturating_add(1);
+                self.storage
+            }
+        }
+    }
+}
+
 /// The ledgers a Soroban RPC currently serves events for, inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionWindow {
@@ -332,9 +392,9 @@ impl EventListener {
         &self,
         source: &S,
         state: &mut ListenerState,
-    ) -> Result<PollOutcome> {
+    ) -> std::result::Result<PollOutcome, PollError> {
         if !state.loaded {
-            state.checkpoint = self.load_checkpoint().await?;
+            state.checkpoint = self.load_checkpoint().await.map_err(PollError::Storage)?;
             state.loaded = true;
         }
 
@@ -349,7 +409,8 @@ impl EventListener {
                 let window = source
                     .retention_window()
                     .await
-                    .inspect_err(|_| METRICS.rpc_error())?;
+                    .inspect_err(|_| METRICS.rpc_error())
+                    .map_err(PollError::Rpc)?;
                 let (start, skipped) = resolve_start(state.checkpoint.as_ref(), window);
                 if let Some(skipped) = skipped {
                     warn!(
@@ -373,13 +434,15 @@ impl EventListener {
         });
         let responses = try_join_all(chunk_requests)
             .await
-            .inspect_err(|_| METRICS.rpc_error())?;
+            .inspect_err(|_| METRICS.rpc_error())
+            .map_err(PollError::Rpc)?;
 
         let latest_ledger = responses
             .iter()
             .map(|response| response.latest_ledger)
             .max()
-            .ok_or_else(|| anyhow::anyhow!("no contract ID filters configured for getEvents"))?;
+            .ok_or_else(|| anyhow::anyhow!("no contract ID filters configured for getEvents"))
+            .map_err(PollError::Rpc)?;
         METRICS.set_rpc_latest_ledger(u64::from(latest_ledger));
 
         // All filters use the same starting cursor; merge their ordered results
@@ -400,13 +463,15 @@ impl EventListener {
             events
                 .last()
                 .map(|event| event.id.clone())
-                .ok_or_else(|| anyhow::anyhow!("full getEvents page contained no events"))?
+                .ok_or_else(|| anyhow::anyhow!("full getEvents page contained no events"))
+                .map_err(PollError::Rpc)?
         } else {
             responses
                 .iter()
                 .map(|response| response.cursor.as_str())
                 .max()
-                .ok_or_else(|| anyhow::anyhow!("getEvents returned no contract responses"))?
+                .ok_or_else(|| anyhow::anyhow!("getEvents returned no contract responses"))
+                .map_err(PollError::Rpc)?
                 .to_string()
         };
         let highest_event_ledger = events.iter().map(|e| e.ledger).max();
@@ -437,7 +502,9 @@ impl EventListener {
         // The batch and the new checkpoint are written in one transaction. If
         // it fails, the checkpoint stays where it was and the page is fetched
         // again; events already stored are skipped.
-        self.store_batch(&raw_events, &checkpoint).await?;
+        self.store_batch(&raw_events, &checkpoint)
+            .await
+            .map_err(PollError::Storage)?;
         METRICS.set_indexed_ledger(u64::from(checkpoint.last_ledger));
         state.checkpoint = Some(checkpoint);
         state.cursor_trusted = true;
@@ -486,7 +553,7 @@ impl EventListener {
         let client = Client::new(&self.config.soroban_rpc_url)?;
         let _running = self.status.mark_running();
         let mut state = ListenerState::default();
-        let mut consecutive_failures: u32 = 0;
+        let mut failures = FailureCounters::default();
         tokio::pin!(shutdown);
 
         loop {
@@ -494,7 +561,7 @@ impl EventListener {
                 _ = &mut shutdown => break,
                 poll_res = self.poll_once(&client, &mut state) => match poll_res {
                     Ok(outcome) => {
-                        consecutive_failures = 0;
+                        failures.reset();
                         if !outcome.events.is_empty() {
                             info!(count = outcome.events.len(), "Processed batch of contract events");
                         }
@@ -507,18 +574,21 @@ impl EventListener {
                         }
                     }
                     Err(err) => {
-                        // Check the position against the retention window
-                        // again before reusing it: if the listener could not
-                        // reach the RPC for longer than the window, the cursor
-                        // is no longer accepted.
-                        state.distrust_cursor();
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        let delay = self.backoff_duration(consecutive_failures);
+                        if matches!(err, PollError::Rpc(_)) {
+                            // Check the position against the retention window
+                            // again before reusing it: if the listener could not
+                            // reach the RPC for longer than the window, the cursor
+                            // is no longer accepted.
+                            state.distrust_cursor();
+                        }
+                        let attempt = failures.record(&err);
+                        let delay = self.backoff_duration(attempt);
                         warn!(
-                            attempt = consecutive_failures,
+                            source = err.source_name(),
+                            attempt,
                             backoff_ms = delay.as_millis() as u64,
-                            error = %format_args!("{err:#}"),
-                            "Poll failed; retrying after backoff (check whether the source is RPC or storage before treating as transient)"
+                            error = %err,
+                            "Poll failed; retrying after backoff"
                         );
                         delay
                     }
@@ -1263,5 +1333,64 @@ mod tests {
         assert_eq!(filtered[0].ledger_seq, 120);
         assert_eq!(filtered[0].tx_hash, "txhash120");
         assert!(filtered[0].xdr_payload.contains("AAAADwAAAAh0cmFuc2Zlcg=="));
+    }
+
+    #[tokio::test]
+    async fn poll_once_classifies_rpc_and_storage_failures() {
+        let mut config = sample_config();
+        config.contract_ids = vec!["CCONTRACT1".to_string()];
+
+        // RPC failure
+        struct DownRpc;
+        #[async_trait]
+        impl EventSource for DownRpc {
+            async fn retention_window(&self) -> Result<RetentionWindow> {
+                anyhow::bail!("rpc unreachable")
+            }
+            async fn events(
+                &self,
+                _start: EventStart,
+                _contract_ids: &[String],
+                _limit: usize,
+            ) -> Result<GetEventsResponse> {
+                anyhow::bail!("rpc unreachable")
+            }
+        }
+        let listener = EventListener::new(config.clone());
+        let mut state = ListenerState::default();
+        let rpc_err = listener.poll_once(&DownRpc, &mut state).await.unwrap_err();
+        assert!(matches!(rpc_err, PollError::Rpc(_)));
+        assert_eq!(rpc_err.source_name(), "RPC");
+
+        // Storage failure (lazy pool to closed port)
+        let bad_pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nonexistent")
+            .expect("valid connection string");
+        let db_listener = EventListener::new(config).with_pool(bad_pool);
+        let mut db_state = ListenerState::default();
+        let db_err = db_listener
+            .poll_once(&DownRpc, &mut db_state)
+            .await
+            .unwrap_err();
+        assert!(matches!(db_err, PollError::Storage(_)));
+        assert_eq!(db_err.source_name(), "storage");
+    }
+
+    #[test]
+    fn failure_counters_isolate_rpc_and_storage_backoff() {
+        let mut counters = FailureCounters::default();
+        let storage_err = PollError::Storage(anyhow::anyhow!("db down"));
+        let rpc_err = PollError::Rpc(anyhow::anyhow!("rpc timeout"));
+
+        assert_eq!(counters.record(&storage_err), 1);
+        assert_eq!(counters.record(&storage_err), 2);
+        assert_eq!(counters.record(&rpc_err), 1);
+        assert_eq!(counters.rpc, 1);
+        assert_eq!(counters.storage, 2);
+
+        counters.reset();
+        assert_eq!(counters.rpc, 0);
+        assert_eq!(counters.storage, 0);
     }
 }
